@@ -10,6 +10,7 @@ use calloop::timer::TimeoutAction;
 use calloop::timer::Timer;
 use calloop::{EventLoop, LoopHandle, LoopSignal};
 use smithay_client_toolkit::activation::{ActivationHandler, ActivationState, RequestData};
+use smithay_client_toolkit::compositor::FrameCallbackData;
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
 use smithay_client_toolkit::data_device_manager::{
     DataDeviceManagerState,
@@ -18,7 +19,6 @@ use smithay_client_toolkit::data_device_manager::{
 };
 use smithay_client_toolkit::delegate_registry;
 use smithay_client_toolkit::globals::GlobalData;
-use smithay_client_toolkit::compositor::FrameCallbackData;
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::{
@@ -55,7 +55,7 @@ use wayland_cursor::CursorTheme;
 use crate::catalog::icons::IconResolver;
 use crate::catalog::{AppEntry, ImageEntry};
 use crate::cli::Options;
-use crate::config::{Color as ConfigColor, Config, KeyChord, Mode, Position};
+use crate::config::{Color as ConfigColor, Colors, Config, KeyChord, Mode, Position};
 use crate::render::canvas::{Canvas, Rgba};
 use crate::render::layout::{Geometry, LayoutKind, Metrics, Rect};
 use crate::render::text::TextRenderer;
@@ -69,7 +69,9 @@ const BTN_LEFT: u32 = 0x110;
 fn word_left(text: &str, cursor: usize) -> usize {
     let prefix = &text[..cursor];
     let trimmed = prefix.trim_end();
-    trimmed.char_indices().rev()
+    trimmed
+        .char_indices()
+        .rev()
         .find(|(_, c)| c.is_whitespace())
         .map_or(0, |(i, c)| i + c.len_utf8())
 }
@@ -245,8 +247,16 @@ pub fn run(
     let data_device_manager = DataDeviceManagerState::bind(&globals, &qh).ok();
 
     let prompt_only = options.prompt_only.is_some();
-    let usage = if dmenu_items.is_none() && !prompt_only { Usage::load() } else { Usage::default() };
-    let wallpaper_state = if mode == Mode::Wallpapers { WallpaperState::load() } else { WallpaperState::default() };
+    let usage = if dmenu_items.is_none() && !prompt_only {
+        Usage::load()
+    } else {
+        Usage::default()
+    };
+    let wallpaper_state = if mode == Mode::Wallpapers {
+        WallpaperState::load()
+    } else {
+        WallpaperState::default()
+    };
     let current_wallpaper = if mode == Mode::Wallpapers {
         let stored = wallpaper_state.path.as_ref().map(std::path::PathBuf::from);
         stored.or_else(|| {
@@ -286,6 +296,7 @@ pub fn run(
         apps,
         images,
         hits: Vec::new(),
+        previous_app_query: None,
         query: String::new(),
         cursor: 0,
         query_selected_all: false,
@@ -312,7 +323,10 @@ pub fn run(
         shm,
         pool: Some(pool),
         frame_pending: false,
-        redraw_pending: false,
+        repaint_pending: None,
+        layout_gen: 0,
+        render_slots: Vec::new(),
+        render_size: None,
         last_navigation: None,
         layer,
         seats,
@@ -411,33 +425,46 @@ pub fn run(
         })
         .map_err(|err| anyhow::anyhow!("cannot insert thumbnail channel: {err}"))?;
     if ui.options.suggest_engine.is_some() {
-        loop_handle.insert_source(suggest_rx, |event, _, ui: &mut Ui| {
-            if let ChannelEvent::Msg((query, rows)) = event {
-                ui.suggest_state.in_flight = ui.suggest_state.in_flight.saturating_sub(1);
-                ui.suggest_state.pending.remove(&query);
-                if !rows.is_empty() {
-                    ui.suggest_state.cache.retain(|(q, _)| q != &query);
-                    ui.suggest_state.cache.push_back((query.clone(), rows.clone()));
-                    if ui.suggest_state.cache.len() > 24 { ui.suggest_state.cache.pop_front(); }
-                }
-                if query == ui.query && !ui.closing && ui.exit.is_none() {
-                    // Retain any explicitly highlighted suggestion if it still exists.
-                    let selected = if ui.selection > 0 {
-                        ui.dmenu.as_ref().and_then(|r| r.get(ui.selection)).cloned()
-                    } else { None };
-                    ui.suggest_state.rows = rows;
-                    ui.install_suggestions();
-                    if let Some(value) = selected {
-                        if let Some(index) = ui.dmenu.as_ref().and_then(|r| r.iter().position(|v| v == &value)) {
+        loop_handle
+            .insert_source(suggest_rx, |event, _, ui: &mut Ui| {
+                if let ChannelEvent::Msg((query, rows)) = event {
+                    ui.suggest_state.in_flight = ui.suggest_state.in_flight.saturating_sub(1);
+                    ui.suggest_state.pending.remove(&query);
+                    if !rows.is_empty() {
+                        ui.suggest_state.cache.retain(|(q, _)| q != &query);
+                        ui.suggest_state
+                            .cache
+                            .push_back((query.clone(), rows.clone()));
+                        if ui.suggest_state.cache.len() > 24 {
+                            ui.suggest_state.cache.pop_front();
+                        }
+                    }
+                    if query == ui.query && !ui.closing && ui.exit.is_none() {
+                        // Retain any explicitly highlighted suggestion if it still exists.
+                        let selected = if ui.selection > 0 {
+                            ui.dmenu.as_ref().and_then(|r| r.get(ui.selection)).cloned()
+                        } else {
+                            None
+                        };
+                        ui.suggest_state.rows = rows;
+                        ui.install_suggestions();
+                        if let Some(value) = selected
+                            && let Some(index) = ui
+                                .dmenu
+                                .as_ref()
+                                .and_then(|r| r.iter().position(|v| v == &value))
+                        {
                             ui.selection = index;
                             ui.ensure_visible();
                         }
+                        ui.redraw();
                     }
-                    ui.redraw();
+                    if query != ui.query {
+                        ui.schedule_suggestions();
+                    }
                 }
-                if query != ui.query { ui.schedule_suggestions(); }
-            }
-        }).map_err(|err| anyhow::anyhow!("cannot insert suggestions channel: {err}"))?;
+            })
+            .map_err(|err| anyhow::anyhow!("cannot insert suggestions channel: {err}"))?;
     }
     WaylandSource::new(conn, queue)
         .insert(loop_handle)
@@ -511,7 +538,12 @@ impl Ui {
                     let pane = g.content.w * 0.41;
                     g.content.w -= pane + gap;
                     g.cell_width = g.content.w;
-                    g.preview = Some(Rect { x: g.content.x + g.content.w + gap, y: g.content.y, w: pane, h: g.content.h });
+                    g.preview = Some(Rect {
+                        x: g.content.x + g.content.w + gap,
+                        y: g.content.y,
+                        w: pane,
+                        h: g.content.h,
+                    });
                     g.grid_area = g.content;
                 }
                 if self.options.desktop && self.options.mesg.is_some() {
@@ -524,26 +556,48 @@ impl Ui {
                     let rows = self.hits.len() as f32 * g.row_height;
                     let available = g.content.h - rows - 8.0 * scale;
                     if available >= 48.0 * scale {
-                        g.preview = Some(Rect { x: g.content.x, y: g.content.y + rows + 8.0 * scale, w: g.content.w, h: available });
+                        g.preview = Some(Rect {
+                            x: g.content.x,
+                            y: g.content.y + rows + 8.0 * scale,
+                            w: g.content.w,
+                            h: available,
+                        });
                         g.content.h = rows;
                     }
                 }
                 g
-            },
+            }
             LayoutKind::Grid => Geometry::grid(&metrics),
         }
     }
 
     fn desktop_app_preview(&self) -> bool {
-        self.options.desktop && self.dmenu.is_none() && !self.prompt_only
-            && self.mode == Mode::Apps && !self.query.is_empty() && (1..=3).contains(&self.hits.len())
+        self.options.desktop
+            && self.dmenu.is_none()
+            && !self.prompt_only
+            && self.mode == Mode::Apps
+            && !self.query.is_empty()
+            && (1..=3).contains(&self.hits.len())
     }
     fn paint_desktop_app_preview(&mut self, canvas: &mut Canvas, g: &Geometry, scale: f32) {
-        let Some(pane) = g.preview else { return; };
-        let Some(icon) = self.hits.get(self.selection).and_then(|hit| self.apps.get(hit.index)).and_then(|app| app.icon.as_deref()) else { return; };
+        let Some(pane) = g.preview else {
+            return;
+        };
+        let Some(icon) = self
+            .hits
+            .get(self.selection)
+            .and_then(|hit| self.apps.get(hit.index))
+            .and_then(|app| app.icon.as_deref())
+        else {
+            return;
+        };
         let size = (pane.w.min(pane.h).min(144.0 * scale) - 8.0 * scale).max(1.0) as u32;
         if let Some(pixmap) = self.icons.load(icon, size) {
-            canvas.blit(&pixmap, (pane.x + (pane.w - size as f32) / 2.0) as i32, (pane.y + (pane.h - size as f32) / 2.0) as i32);
+            canvas.blit(
+                &pixmap,
+                (pane.x + (pane.w - size as f32) / 2.0) as i32,
+                (pane.y + (pane.h - size as f32) / 2.0) as i32,
+            );
         }
     }
     fn theme_picker(&self) -> bool {
@@ -555,37 +609,66 @@ impl Ui {
     }
 
     fn paint_bookmark_preview(&mut self, canvas: &mut Canvas, g: &Geometry, scale: f32) {
-        let Some(pane) = g.preview else { return; };
-        let Some(hit) = self.hits.get(self.selection) else { return; };
-        let Some(line) = self.dmenu.as_ref().and_then(|items| items.get(hit.index)) else { return; };
+        let Some(pane) = g.preview else {
+            return;
+        };
+        let Some(hit) = self.hits.get(self.selection) else {
+            return;
+        };
+        let Some(line) = self.dmenu.as_ref().and_then(|items| items.get(hit.index)) else {
+            return;
+        };
         let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() < 4 { return; }
+        if fields.len() < 4 {
+            return;
+        }
         let c = self.config.colors.clone();
         let font = self.config.font_size * scale;
         let x = pane.x + 4.0 * scale;
         let w = pane.w - 8.0 * scale;
         let size = (120.0 * scale).min(w).max(1.0) as u32;
         let y = pane.y + 10.0 * scale;
-        canvas.fill_rect(pane.x - 6.0 * scale, pane.y, scale, pane.h, rgba(c.selection));
-        if let Some(icon) = self.icons.load(fields[3], size).or_else(|| self.icons.load("web-browser", size)) {
+        canvas.fill_rect(
+            pane.x - 6.0 * scale,
+            pane.y,
+            scale,
+            pane.h,
+            rgba(c.selection),
+        );
+        if let Some(icon) = self
+            .icons
+            .load(fields[3], size)
+            .or_else(|| self.icons.load("web-browser", size))
+        {
             canvas.blit(&icon, (x + (w - size as f32) / 2.0) as i32, y as i32);
         }
         let mut ty = y + size as f32 + 16.0 * scale;
         let mut line = String::new();
         for word in fields[0].split_whitespace() {
-            let next = if line.is_empty() { word.to_owned() } else { format!("{} {}", line, word) };
+            let next = if line.is_empty() {
+                word.to_owned()
+            } else {
+                format!("{} {}", line, word)
+            };
             if !line.is_empty() && self.text.measure(&next, font) > w {
-                self.text.draw(canvas, &line, x, ty, font, rgba(c.accent), w);
+                self.text
+                    .draw(canvas, &line, x, ty, font, rgba(c.accent), w);
                 ty += font * 1.45;
                 line = word.to_owned();
-            } else { line = next; }
-            if ty + font * 3.0 > pane.y + pane.h { break; }
+            } else {
+                line = next;
+            }
+            if ty + font * 3.0 > pane.y + pane.h {
+                break;
+            }
         }
         if !line.is_empty() {
-            self.text.draw(canvas, &line, x, ty, font, rgba(c.accent), w);
+            self.text
+                .draw(canvas, &line, x, ty, font, rgba(c.accent), w);
             ty += font * 1.8;
         }
-        self.text.draw(canvas, fields[2], x, ty, font * 0.85, rgba(c.text), w);
+        self.text
+            .draw(canvas, fields[2], x, ty, font * 0.85, rgba(c.text), w);
     }
 
     fn theme_command(&mut self, action: &str) {
@@ -594,35 +677,64 @@ impl Ui {
             self.quit(0);
             return;
         }
-        let Some(hit) = self.hits.get(self.selection) else { return; };
-        let Some(line) = self.dmenu.as_ref().and_then(|items| items.get(hit.index)) else { return; };
+        let Some(hit) = self.hits.get(self.selection) else {
+            return;
+        };
+        let Some(line) = self.dmenu.as_ref().and_then(|items| items.get(hit.index)) else {
+            return;
+        };
         println!("{}\t{}", action, self.options.dmenu_accept(line));
         self.quit(0);
     }
 
     fn paint_theme_preview(&mut self, canvas: &mut Canvas, g: &Geometry, scale: f32) {
-        let Some(pane) = g.preview else { return; };
-        let Some(hit) = self.hits.get(self.selection) else { return; };
-        let Some(line) = self.dmenu.as_ref().and_then(|items| items.get(hit.index)) else { return; };
+        let Some(pane) = g.preview else {
+            return;
+        };
+        let Some(hit) = self.hits.get(self.selection) else {
+            return;
+        };
+        let Some(line) = self.dmenu.as_ref().and_then(|items| items.get(hit.index)) else {
+            return;
+        };
         let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() < 7 { return; }
+        if fields.len() < 7 {
+            return;
+        }
         let c = self.config.colors.clone();
         let font = self.config.font_size * scale;
         let x = pane.x + 4.0 * scale;
         let w = pane.w - 8.0 * scale;
         let mut y = pane.y + 4.0 * scale;
-        canvas.fill_rect(pane.x - 6.0 * scale, pane.y, scale, pane.h, rgba(c.selection));
-        self.text.draw(canvas, fields[0], x, y, font * 1.1, rgba(c.accent), w);
+        canvas.fill_rect(
+            pane.x - 6.0 * scale,
+            pane.y,
+            scale,
+            pane.h,
+            rgba(c.selection),
+        );
+        self.text
+            .draw(canvas, fields[0], x, y, font * 1.1, rgba(c.accent), w);
         y += font * 1.9;
-        self.text.draw(canvas, fields[2], x, y, font * 0.85, rgba(c.text), w);
+        self.text
+            .draw(canvas, fields[2], x, y, font * 0.85, rgba(c.text), w);
         y += font * 1.8;
         let draw_palette = |canvas: &mut Canvas, values: &str, y: f32| {
             let sw = ((w - 7.0 * 4.0 * scale) / 8.0).min(19.0 * scale);
             for (i, hex) in values.split(',').take(16).enumerate() {
-                if hex.len() == 7 && hex.starts_with('#') && hex[1..].bytes().all(|b| b.is_ascii_hexdigit()) {
-                    if let Ok(color) = ConfigColor::parse(hex) {
-                        canvas.fill_round_rect(x + (i % 8) as f32 * (sw + 4.0 * scale), y + (i / 8) as f32 * (sw + 5.0 * scale), sw, sw, sw / 2.0, rgba(color));
-                    }
+                if hex.len() == 7
+                    && hex.starts_with('#')
+                    && hex[1..].bytes().all(|b| b.is_ascii_hexdigit())
+                    && let Ok(color) = ConfigColor::parse(hex)
+                {
+                    canvas.fill_round_rect(
+                        x + (i % 8) as f32 * (sw + 4.0 * scale),
+                        y + (i / 8) as f32 * (sw + 5.0 * scale),
+                        sw,
+                        sw,
+                        sw / 2.0,
+                        rgba(color),
+                    );
                 }
             }
         };
@@ -630,8 +742,12 @@ impl Ui {
         y += 32.0 * scale;
         canvas.fill_rect(x, y, w, scale, rgba(c.selection));
         y += 10.0 * scale;
-        for text in [format!("Source: {}", fields[4]), format!("Author: {}", fields[5])] {
-            self.text.draw(canvas, &text, x, y, font * 0.9, rgba(c.text), w);
+        for text in [
+            format!("Source: {}", fields[4]),
+            format!("Author: {}", fields[5]),
+        ] {
+            self.text
+                .draw(canvas, &text, x, y, font * 0.9, rgba(c.text), w);
             y += font * 1.55;
         }
         if self.theme_details {
@@ -641,8 +757,11 @@ impl Ui {
                 y += 57.0 * scale;
             }
             for row in details.take(4) {
-                if y + font * 1.3 > pane.y + pane.h { break; }
-                self.text.draw(canvas, row, x, y, font * 0.82, rgba(c.text), w);
+                if y + font * 1.3 > pane.y + pane.h {
+                    break;
+                }
+                self.text
+                    .draw(canvas, row, x, y, font * 0.82, rgba(c.text), w);
                 y += font * 1.4;
             }
         }
@@ -652,9 +771,21 @@ impl Ui {
         let mut rows = Vec::new();
         if !self.query.trim().is_empty() {
             rows.push(self.query.clone());
-            rows.extend(self.suggest_state.rows.iter().filter(|s| s.as_str() != self.query).cloned());
+            rows.extend(
+                self.suggest_state
+                    .rows
+                    .iter()
+                    .filter(|s| s.as_str() != self.query)
+                    .cloned(),
+            );
         }
-        self.hits = (0..rows.len()).map(|index| Hit { index, score: 0, ranges: Vec::new() }).collect();
+        self.hits = (0..rows.len())
+            .map(|index| Hit {
+                index,
+                score: 0,
+                ranges: Vec::new(),
+            })
+            .collect();
         self.dmenu = Some(rows);
         self.selection = 0;
         self.scroll = 0;
@@ -663,31 +794,49 @@ impl Ui {
     }
 
     fn schedule_suggestions(&mut self) {
-        if self.suggest_state.timer || self.suggest_state.in_flight >= 2 ||
-            self.suggest_state.pending.contains(&self.query) ||
-            !crate::suggestions::eligible(&self.query) || self.closing || self.exit.is_some() { return; }
-        let Some(engine) = self.options.suggest_engine.clone() else { return; };
+        if self.suggest_state.timer
+            || self.suggest_state.in_flight >= 2
+            || self.suggest_state.pending.contains(&self.query)
+            || !crate::suggestions::eligible(&self.query)
+            || self.closing
+            || self.exit.is_some()
+        {
+            return;
+        }
+        let Some(engine) = self.options.suggest_engine.clone() else {
+            return;
+        };
         self.suggest_state.timer = true;
         let handle = self.loop_handle.clone();
-        let _ = handle.insert_source(Timer::from_duration(Duration::from_millis(150)), move |_, _, ui: &mut Ui| {
-            let remaining = Duration::from_millis(150).saturating_sub(ui.suggest_state.changed.elapsed());
-            if !remaining.is_zero() { return TimeoutAction::ToDuration(remaining); }
-            ui.suggest_state.timer = false;
-            if !ui.closing && ui.exit.is_none() && ui.suggest_state.in_flight < 2 &&
-                !ui.suggest_state.pending.contains(&ui.query) && crate::suggestions::eligible(&ui.query) {
-                ui.suggest_state.in_flight += 1;
-                let query = ui.query.clone();
-                ui.suggest_state.pending.insert(query.clone());
-                ui.redraw();
-                let tx = ui.suggest_tx.clone();
-                let engine = engine.clone();
-                std::thread::spawn(move || {
-                    let rows = crate::suggestions::fetch(&engine, &query);
-                    let _ = tx.send((query, rows));
-                });
-            }
-            TimeoutAction::Drop
-        });
+        let _ = handle.insert_source(
+            Timer::from_duration(Duration::from_millis(150)),
+            move |_, _, ui: &mut Ui| {
+                let remaining =
+                    Duration::from_millis(150).saturating_sub(ui.suggest_state.changed.elapsed());
+                if !remaining.is_zero() {
+                    return TimeoutAction::ToDuration(remaining);
+                }
+                ui.suggest_state.timer = false;
+                if !ui.closing
+                    && ui.exit.is_none()
+                    && ui.suggest_state.in_flight < 2
+                    && !ui.suggest_state.pending.contains(&ui.query)
+                    && crate::suggestions::eligible(&ui.query)
+                {
+                    ui.suggest_state.in_flight += 1;
+                    let query = ui.query.clone();
+                    ui.suggest_state.pending.insert(query.clone());
+                    ui.redraw();
+                    let tx = ui.suggest_tx.clone();
+                    let engine = engine.clone();
+                    std::thread::spawn(move || {
+                        let rows = crate::suggestions::fetch(&engine, &query);
+                        let _ = tx.send((query, rows));
+                    });
+                }
+                TimeoutAction::Drop
+            },
+        );
     }
 
     fn refresh(&mut self) {
@@ -700,10 +849,17 @@ impl Ui {
                 let q = self.query.to_lowercase();
                 if !crate::suggestions::eligible(&self.query) {
                     self.suggest_state.rows.clear();
-                } else if let Some((_, rows)) = self.suggest_state.cache.iter().find(|(key, _)| key == &self.query) {
+                } else if let Some((_, rows)) = self
+                    .suggest_state
+                    .cache
+                    .iter()
+                    .find(|(key, _)| key == &self.query)
+                {
                     self.suggest_state.rows = rows.clone();
                 } else {
-                    self.suggest_state.rows.retain(|r| r.to_lowercase().starts_with(&q));
+                    self.suggest_state
+                        .rows
+                        .retain(|r| r.to_lowercase().starts_with(&q));
                 }
                 self.schedule_suggestions();
             }
@@ -711,6 +867,12 @@ impl Ui {
             return;
         }
         let query = Query::new(&self.query, &self.config.search);
+        let app_search = self.mode == Mode::Apps && self.dmenu.is_none();
+        let narrow = app_search
+            && self
+                .previous_app_query
+                .as_deref()
+                .is_some_and(|old| search::can_narrow(old, &self.query, query.mode));
         let hits = match self.mode {
             Mode::Apps => {
                 if let Some(items) = &self.dmenu {
@@ -722,7 +884,9 @@ impl Ui {
                                 let title = self.options.dmenu_display(line);
                                 let meta = line.split('\t').nth(2).unwrap_or("");
                                 if let Some(mut h) = search::score_image(&query, title) {
-                                    if !query.is_empty() { h.score += 10000; }
+                                    if !query.is_empty() {
+                                        h.score += 10000;
+                                    }
                                     h
                                 } else {
                                     let mut h = search::score_image(&query, meta)?;
@@ -739,10 +903,18 @@ impl Ui {
                             Some(hit)
                         })
                         .collect();
-                    if !self.options.no_sort { hits.sort_by_key(|hit| std::cmp::Reverse(hit.score)); }
+                    if !self.options.no_sort {
+                        hits.sort_by_key(|hit| std::cmp::Reverse(hit.score));
+                    }
                     hits
                 } else {
-                    search::rank_apps(&self.apps, &query, &self.usage)
+                    if narrow {
+                        let mut hits = std::mem::take(&mut self.hits);
+                        search::rerank_apps(&self.apps, &query, &self.usage, &mut hits);
+                        hits
+                    } else {
+                        search::rank_apps(&self.apps, &query, &self.usage)
+                    }
                 }
             }
             Mode::Wallpapers => {
@@ -764,13 +936,18 @@ impl Ui {
                 hits
             }
         };
+        self.previous_app_query = app_search.then(|| self.query.clone());
         self.hits = hits;
         self.selection_anim = None;
         if self.theme_picker() || self.bookmark_picker() || self.options.desktop {
             self.selection = 0;
             self.scroll = 0;
         }
-        if self.options.auto_select && !self.options.no_mouse && !self.options.multi_select && self.hits.len() == 1 {
+        if self.options.auto_select
+            && !self.options.no_mouse
+            && !self.options.multi_select
+            && self.hits.len() == 1
+        {
             self.selection = 0;
         }
         if self.hits.is_empty() {
@@ -832,7 +1009,9 @@ impl Ui {
         let previous = self.selection;
         let previous_scroll = self.scroll;
         let next = (self.selection as isize + delta).clamp(0, self.hits.len() as isize - 1);
-        if previous == next as usize { return; }
+        if previous == next as usize {
+            return;
+        }
         self.selection = next as usize;
         self.ensure_visible();
         if previous_scroll == self.scroll {
@@ -842,11 +1021,19 @@ impl Ui {
             self.selection_anim = None;
             self.last_navigation = Some(Instant::now());
         }
-        self.redraw();
+        if previous_scroll == self.scroll && self.partial_list_eligible() {
+            self.request_repaint(RepaintScope::SelectionOnly {
+                previous,
+                current: self.selection,
+            });
+        } else {
+            self.redraw();
+        }
     }
 
     fn animate_selection(&mut self, from: f32, to: f32) {
-        if !self.config.window.animations || self.options.suggest_engine.is_some()
+        if !self.config.window.animations
+            || self.options.suggest_engine.is_some()
             || self.kind() != LayoutKind::List
             || self.hits.is_empty()
             || self.options.bench_startup
@@ -854,7 +1041,9 @@ impl Ui {
             return;
         }
         let now = Instant::now();
-        let rapid = self.last_navigation.replace(now)
+        let rapid = self
+            .last_navigation
+            .replace(now)
             .is_some_and(|last| now.duration_since(last) < Duration::from_millis(80));
         if rapid {
             // Repeated keys should follow input immediately instead of keeping
@@ -882,7 +1071,9 @@ impl Ui {
 
     fn selection_tick(&mut self) {
         self.selection_timer_pending = false;
-        if self.selection_anim.is_none() { return; }
+        if self.selection_anim.is_none() {
+            return;
+        }
         if let Some((_, _, start)) = self.selection_anim {
             if start.elapsed() >= Duration::from_millis(90) {
                 self.selection_anim = None;
@@ -900,7 +1091,9 @@ impl Ui {
     }
 
     fn erase_selected_query(&mut self) -> bool {
-        if !self.query_selected_all { return false; }
+        if !self.query_selected_all {
+            return false;
+        }
         self.query_selected_all = false;
         self.query.clear();
         self.cursor = 0;
@@ -922,7 +1115,9 @@ impl Ui {
 
     fn backspace(&mut self) {
         self.remember_edit();
-        if self.erase_selected_query() { return; }
+        if self.erase_selected_query() {
+            return;
+        }
         if self.cursor == 0 {
             return;
         }
@@ -938,7 +1133,9 @@ impl Ui {
 
     fn delete_forward(&mut self) {
         self.remember_edit();
-        if self.erase_selected_query() { return; }
+        if self.erase_selected_query() {
+            return;
+        }
         if self.cursor >= self.query.len() {
             return;
         }
@@ -952,7 +1149,9 @@ impl Ui {
 
     fn delete_word(&mut self) {
         self.remember_edit();
-        if self.erase_selected_query() { return; }
+        if self.erase_selected_query() {
+            return;
+        }
         let cut = word_left(&self.query, self.cursor);
         self.query.replace_range(cut..self.cursor, "");
         self.cursor = cut;
@@ -1041,23 +1240,28 @@ impl Ui {
             self.quit(code);
             return;
         }
-        let Some(items) = &self.dmenu else { return; };
+        let Some(items) = &self.dmenu else {
+            return;
+        };
         if self.options.multi_select && !self.marked_rows.is_empty() {
             for index in &self.marked_rows {
-                if let Some(line) = items.get(*index) {
-                    if let Some(output) = crate::cli::dmenu_output(&self.options, Some(line), *index, &self.query) {
-                        println!("{output}");
-                    }
+                if let Some(line) = items.get(*index)
+                    && let Some(output) =
+                        crate::cli::dmenu_output(&self.options, Some(line), *index, &self.query)
+                {
+                    println!("{output}");
                 }
             }
             self.quit(code);
             return;
         }
         let index = self.hits.get(self.selection).map(|h| h.index);
-        if let Some(output) = crate::cli::dmenu_output(&self.options,
+        if let Some(output) = crate::cli::dmenu_output(
+            &self.options,
             index.and_then(|i| items.get(i)).map(String::as_str),
-            index.unwrap_or(0), &self.query)
-        {
+            index.unwrap_or(0),
+            &self.query,
+        ) {
             println!("{output}");
             self.quit(code);
         }
@@ -1074,8 +1278,13 @@ impl Ui {
         }
         if self.prompt_only {
             let value = if self.options.suggest_engine.is_some() {
-                self.hits.get(self.selection).and_then(|h| self.dmenu.as_ref()?.get(h.index)).unwrap_or(&self.query)
-            } else { &self.query };
+                self.hits
+                    .get(self.selection)
+                    .and_then(|h| self.dmenu.as_ref()?.get(h.index))
+                    .unwrap_or(&self.query)
+            } else {
+                &self.query
+            };
             println!("{value}");
             self.quit(0);
             return;
@@ -1108,10 +1317,10 @@ impl Ui {
                         )
                     {
                         if self.options.native_bookmarks {
-                    println!("{}", crate::bookmarks::url_for(&output));
-                } else {
-                    println!("{output}");
-                }
+                            println!("{}", crate::bookmarks::url_for(&output));
+                        } else {
+                            println!("{output}");
+                        }
                         self.quit(0);
                     }
                     return;
@@ -1317,45 +1526,155 @@ impl Ui {
     }
 
     fn redraw(&mut self) {
-        if !self.configured || self.exit.is_some() { return; }
-        self.redraw_pending = true;
-        if self.frame_pending { return; }
+        self.request_repaint(RepaintScope::Full);
+    }
+
+    fn request_repaint(&mut self, scope: RepaintScope) {
+        if !self.configured || self.exit.is_some() {
+            return;
+        }
+        if scope == RepaintScope::Full {
+            self.layout_gen = self.layout_gen.wrapping_add(1);
+        }
+        self.repaint_pending = Some(self.repaint_pending.map_or(scope, |old| old.merge(scope)));
+        self.draw_pending();
+    }
+
+    fn partial_list_eligible(&self) -> bool {
+        let w = &self.config.window;
+        let effects = &self.config.effects;
+        self.options.desktop
+            && self.dmenu.is_none()
+            && self.mode == Mode::Apps
+            && self.kind() == LayoutKind::List
+            && !self.desktop_app_preview()
+            && !self.hits.is_empty()
+            && self.selection_anim.is_none()
+            && self.opacity == 1.0
+            && !effects.gradient
+            && !effects.top_highlight
+            && !effects.selection_glow
+            && w.radius <= 0.0
+            && !w.icon_background
+            && self.config.colors.background.3 == 255
+            && w.padding >= 2
+            && self.options.mesg.is_none()
+            && self.message.is_none()
+            && self.preedit.is_empty()
+            && !self.options.multi_select
+            && (!w.hide_before_typing || !self.query.is_empty())
+    }
+
+    fn draw_pending(&mut self) {
+        if !self.configured || self.exit.is_some() || self.frame_pending {
+            return;
+        }
+        let Some(scope) = self.repaint_pending else {
+            return;
+        };
         let scale = self.scale.max(1) as u32;
         let width = (self.width * scale).max(1);
         let height = (self.height * scale).max(1);
-        // Temporarily own the pool so paint() can borrow the rest of Ui.
-        // The slot borrow ends before the buffer is attached.
-        let Some(mut pool) = self.pool.take() else { return; };
+        let Some(mut pool) = self.pool.take() else {
+            return;
+        };
         let format = if cfg!(target_endian = "little")
-            && self.shm.formats().contains(&wl_shm::Format::Abgr8888) {
+            && self.shm.formats().contains(&wl_shm::Format::Abgr8888)
+        {
             wl_shm::Format::Abgr8888
         } else {
             wl_shm::Format::Argb8888
         };
+        let size = (width, height, format);
+        let mut slots = std::mem::take(&mut self.render_slots);
+        if self.render_size != Some(size) {
+            slots.clear();
+            self.render_size = Some(size);
+        }
+        let mut index = slots
+            .iter()
+            .position(|slot| !slot.buffer.slot().has_active_buffers());
+        if index.is_none()
+            && slots.len() < 2
+            && let Ok((buffer, _)) =
+                pool.create_buffer(width as i32, height as i32, (width * 4) as i32, format)
+        {
+            index = Some(slots.len());
+            slots.push(ShmSlot {
+                buffer,
+                layout_gen: 0,
+                previous_selected: None,
+            });
+        }
+        // If a compositor keeps both buffers busy, preserve liveness with a transient full buffer.
+        // SCTK owns the release bookkeeping; never borrow an active buffer's mmap.
+        let mut transient = None;
+        if index.is_none()
+            && let Ok((buffer, _)) =
+                pool.create_buffer(width as i32, height as i32, (width * 4) as i32, format)
+        {
+            transient = Some(ShmSlot {
+                buffer,
+                layout_gen: 0,
+                previous_selected: None,
+            });
+        }
+        let partial_eligible = self.partial_list_eligible() && format == wl_shm::Format::Abgr8888;
         let result = (|| {
-            let (buffer, bytes) = pool.create_buffer(width as i32, height as i32,
-                (width * 4) as i32, format).ok()?;
+            let slot = match index {
+                Some(i) => slots.get_mut(i)?,
+                None => transient.as_mut()?,
+            };
+            // SAFETY invariant (enforced by SCTK's safe API): canvas() returns a unique
+            // writable slice only after wl_buffer.release; dimensions match the slot.
+            let bytes = slot.buffer.canvas(&mut pool)?;
             let mut canvas = Canvas::from_bytes(bytes, width, height)?;
-            self.paint(&mut canvas, scale as f32);
-            canvas.multiply_alpha(self.opacity);
-            if format == wl_shm::Format::Argb8888 {
-                canvas.swap_red_blue();
+            let dirty = if partial_eligible && slot.layout_gen == self.layout_gen {
+                scope.dirty_rows(slot.previous_selected)
+            } else {
+                None
+            };
+            let mut damage = [(0, 0); 4];
+            let partial = if let Some(rows) = dirty {
+                self.paint_partial_list(&mut canvas, scale as f32, rows, &mut damage)
+            } else {
+                false
+            };
+            if !partial {
+                self.paint(&mut canvas, scale as f32);
+                canvas.multiply_alpha(self.opacity);
+                if format == wl_shm::Format::Argb8888 {
+                    canvas.swap_red_blue();
+                }
             }
-            Some(buffer)
+            slot.layout_gen = self.layout_gen;
+            slot.previous_selected = partial_eligible.then_some(self.selection);
+            let surface = self.layer.wl_surface();
+            surface.set_buffer_scale(scale as i32);
+            if slot.buffer.attach_to(surface).is_err() {
+                return None;
+            }
+            if partial {
+                for (top, bottom) in damage {
+                    if bottom > top {
+                        surface.damage_buffer(0, top as i32, width as i32, (bottom - top) as i32);
+                    }
+                }
+            } else {
+                surface.damage_buffer(0, 0, width as i32, height as i32);
+            }
+            surface.frame(&self.qh, FrameCallbackData(surface.clone()));
+            self.frame_pending = true;
+            self.repaint_pending = None;
+            self.layer.commit();
+            Some(())
         })();
         self.pool = Some(pool);
-        let Some(buffer) = result else {
-            tracing::warn!("cannot create render buffer");
+        self.render_slots = slots;
+        if result.is_none() {
+            tracing::warn!("cannot render or attach buffer");
             return;
-        };
-        let surface = self.layer.wl_surface();
-        surface.set_buffer_scale(scale as i32);
-        surface.damage_buffer(0, 0, width as i32, height as i32);
-        if buffer.attach_to(surface).is_err() { return; }
-        surface.frame(&self.qh, FrameCallbackData(surface.clone()));
-        self.frame_pending = true;
-        self.redraw_pending = false;
-        self.layer.commit();
+        }
         self.sync_ime();
         if self.options.bench_startup && !self.bench_done {
             self.bench_done = true;
@@ -1416,139 +1735,37 @@ impl Ui {
             );
         }
 
-        let prompt = if self.prompt_only {
-            self.options
-                .prompt_only
-                .clone()
-                .unwrap_or_else(|| "> ".to_string())
-        } else {
-            self.options
-                .prompt
-                .clone()
-                .unwrap_or_else(|| self.config.window.prompt.clone())
-        };
-        let counter = if self.options.suggest_engine.is_some() {
-            if self.suggest_state.in_flight > 0 && self.suggest_state.rows.is_empty() {
-                "Searching…".to_owned()
-            } else { String::new() }
-        } else if self.options.multi_select {
-            format!("{} selected", self.marked_rows.len())
-        } else if self.hits.is_empty() {
-            "0 / 0".to_string()
-        } else {
-            format!("{} / {}", self.selection.saturating_add(1), self.hits.len())
-        };
-        let counter_width = self.text.measure(&counter, font * 0.8);
-        let text_y = geometry.header.y + (geometry.header.h - font * 1.25).max(0.0) / 2.0;
-        let prompt_width = self.text.draw(
-            canvas,
-            &prompt,
-            geometry.header.x,
-            text_y,
-            font,
-            rgba(colors.prompt),
-            geometry.header.w,
-        );
-        let query_x = geometry.header.x + prompt_width;
-        let query_width =
-            (geometry.header.w - prompt_width - counter_width - 10.0 * scale).max(0.0);
-        let display_query = if let Some(mask) = self.options.password {
-            mask.to_string().repeat(self.query.chars().count())
-        } else {
-            self.query.clone()
-        };
-        let query_end = if self.query.is_empty() {
-            let placeholder = self
-                .options
-                .placeholder
-                .clone()
-                .unwrap_or_else(|| self.config.window.placeholder.clone());
-            self.text.draw(
-                canvas,
-                &placeholder,
-                query_x,
-                text_y,
-                font,
-                rgba(colors.placeholder),
-                query_width,
-            );
-            query_x
-        } else {
-            if self.query_selected_all {
-                let w = self.text.measure(&display_query, font).min(query_width);
-                canvas.fill_rect(query_x, text_y, w, font * 1.25, rgba(colors.selection));
+        if self.partial_list_eligible() {
+            // Use the same bounded row/header renderer for fresh and reused buffers.
+            // This makes the dirty-region invariant independent of glyph bearings.
+            if self.paint_banded_list(canvas, &geometry, scale, None, &mut [(0, 0); 4]) {
+                return;
             }
-            let end = self.text.draw(
-                canvas,
-                &display_query,
-                query_x,
-                text_y,
-                font,
-                rgba(colors.input),
-                query_width,
-            );
-            query_x + end
-        };
-        let cursor_x = if self.query.is_empty() {
-            query_x
-        } else {
-            let prefix = if let Some(mask) = self.options.password {
-                mask.to_string().repeat(self.query[..self.cursor].chars().count())
-            } else {
-                self.query[..self.cursor].to_owned()
-            };
-            (query_x + self.text.measure(&prefix, font)).min(query_end)
-        };
-        let cursor_height = font * 1.2;
-        canvas.fill_rect(
-            cursor_x + 1.0,
-            text_y,
-            (2.0 * scale).max(1.0),
-            cursor_height,
-            rgba(colors.prompt),
-        );
-        self.ime_cursor = Some((
-            cursor_x as i32,
-            text_y as i32,
-            (2.0 * scale).max(1.0) as i32,
-            cursor_height as i32,
-        ));
-        if !self.preedit.is_empty() {
-            let preedit_x = cursor_x + 3.0 * scale;
-            let preedit_width = (query_x + query_width - preedit_x).max(0.0);
-            let width = self.text.draw(
-                canvas,
-                &self.preedit,
-                preedit_x,
-                text_y,
-                font,
-                rgba(colors.accent),
-                preedit_width,
-            );
-            canvas.fill_rect(
-                preedit_x,
-                text_y + font * 1.28,
-                width.max(1.0),
-                1.5 * scale,
-                rgba(colors.accent),
-            );
         }
-        self.text.draw(
-            canvas,
-            &counter,
-            geometry.header.x + geometry.header.w - counter_width,
-            text_y,
-            font * 0.8,
-            rgba(colors.counter),
-            counter_width,
-        );
+        self.paint_header(canvas, &geometry, font, scale, &colors);
 
         if self.theme_picker() {
             let hint = "Enter Apply   Ctrl+I Info   Ctrl+R Sync   Ctrl+D Delete";
-            self.text.draw(canvas, hint, geometry.header.x, geometry.header.y + geometry.header.h + 2.0 * scale, font * 0.76, rgba(colors.text), geometry.header.w);
+            self.text.draw(
+                canvas,
+                hint,
+                geometry.header.x,
+                geometry.header.y + geometry.header.h + 2.0 * scale,
+                font * 0.76,
+                rgba(colors.text),
+                geometry.header.w,
+            );
             self.paint_theme_preview(canvas, &geometry, scale);
         } else if self.bookmark_picker() {
-            self.text.draw(canvas, "Enter Open   Arrows / Tab Navigate", geometry.header.x, geometry.header.y + geometry.header.h + 2.0 * scale, font * 0.76, rgba(colors.text), geometry.header.w);
+            self.text.draw(
+                canvas,
+                "Enter Open   Arrows / Tab Navigate",
+                geometry.header.x,
+                geometry.header.y + geometry.header.h + 2.0 * scale,
+                font * 0.76,
+                rgba(colors.text),
+                geometry.header.w,
+            );
             self.paint_bookmark_preview(canvas, &geometry, scale);
         } else if self.desktop_app_preview() {
             self.paint_desktop_app_preview(canvas, &geometry, scale);
@@ -1595,177 +1812,9 @@ impl Ui {
             LayoutKind::List => {
                 let visible = geometry.visible_rows().max(1);
                 let end = (self.scroll + visible).min(self.hits.len());
-                let selection_radius = if self.config.window.selection_radius > 0.0 {
-                    self.config.window.selection_radius * scale
-                } else {
-                    8.0 * scale
-                };
-                if self.selection < self.hits.len() {
-                    let mut index = self.selection as f32;
-                    if let Some((from, to, start)) = self.selection_anim {
-                        let t = (start.elapsed().as_secs_f32() * 1000.0 / 90.0).clamp(0.0, 1.0);
-                        let eased = t * t * (3.0 - 2.0 * t);
-                        index = from + (to - from) * eased;
-                    }
-                    let y = geometry.content.y
-                        + (index - self.scroll as f32) * geometry.row_height
-                        + 1.0;
-                    let x = geometry.content.x;
-                    let w = geometry.content.w;
-                    let h = (geometry.row_height - 2.0).max(1.0);
-                    if self.config.effects.selection_glow {
-                        let accent = colors.accent;
-                        canvas.stroke_round_rect(
-                            x - 1.0 * scale,
-                            y,
-                            w + 2.0 * scale,
-                            h,
-                            selection_radius + 1.0 * scale,
-                            1.0 * scale,
-                            Rgba(accent.0, accent.1, accent.2, 40),
-                        );
-                        canvas.stroke_round_rect(
-                            x,
-                            y + 0.5 * scale,
-                            w,
-                            h - 1.0 * scale,
-                            selection_radius,
-                            1.0 * scale,
-                            Rgba(accent.0, accent.1, accent.2, 70),
-                        );
-                    }
-                    canvas.fill_round_rect(x, y, w, h, selection_radius, rgba(colors.selection));
-                    if self.config.window.selection_bar {
-                        canvas.fill_round_rect(
-                            x + 2.0 * scale,
-                            y + 6.0 * scale,
-                            3.0 * scale,
-                            (h - 12.0 * scale).max(2.0),
-                            1.5 * scale,
-                            rgba(colors.accent),
-                        );
-                    }
-                }
+                self.paint_selection(canvas, &geometry, scale, &colors);
                 for position in self.scroll..end {
-                    let hit = self.hits[position].clone();
-                    let rect = geometry.list_row_rect(position, self.scroll);
-                    let selected = position == self.selection;
-                    let text_color = if selected {
-                        rgba(colors.selection_text)
-                    } else {
-                        rgba(colors.text)
-                    };
-                    let match_color = if selected {
-                        rgba(colors.selection_match)
-                    } else {
-                        rgba(colors.matched)
-                    };
-                    let icon_size = self.config.window.icon_size * scale;
-                    let icon_x = rect.x + 10.0 * scale;
-                    let icon_y = rect.y + (rect.h - icon_size) / 2.0;
-                    let title = self.hit_title(&hit);
-                    let subtitle = self.hit_subtitle(&hit);
-                    let mut title_x = icon_x + icon_size + 10.0 * scale;
-                    let mut title_width = rect.x + rect.w - title_x - 8.0 * scale;
-
-                    if !self.options.no_icons {
-                        let icon = if let Some(items) = &self.dmenu {
-                            if self.bookmark_picker() {
-                                items.get(hit.index).and_then(|line| line.split('\t').nth(3))
-                                    .and_then(|name| self.icons.load(name, icon_size as u32))
-                            } else if self.options.desktop {
-                                items.get(hit.index).and_then(|line| line.split_once('\0'))
-                                    .and_then(|(_, meta)| {
-                                        let mut fields = meta.split('\x1f');
-                                        while let Some(key) = fields.next() {
-                                            let value = fields.next()?;
-                                            if key == "icon" { return Some(value); }
-                                        }
-                                        None
-                                     }).and_then(|names| names.split(',').find_map(|name| self.icons.load(name, icon_size as u32)))
-                            } else { None }
-                        } else if self.mode == Mode::Apps {
-                            self.apps
-                                .get(hit.index)
-                                .and_then(|app| app.icon.as_deref())
-                                .and_then(|name| self.icons.load(name, icon_size as u32))
-                        } else {
-                            None
-                        };
-                        if let Some(icon) = icon {
-                            if self.config.window.icon_background {
-                                canvas.fill_round_rect(
-                                    icon_x - 4.0 * scale,
-                                    icon_y - 4.0 * scale,
-                                    icon_size + 8.0 * scale,
-                                    icon_size + 8.0 * scale,
-                                    6.0 * scale,
-                                    rgba(colors.icon_tile),
-                                );
-                            }
-                            canvas.blit(&icon, icon_x as i32, icon_y as i32);
-                        } else {
-                            draw_monogram(
-                                &mut self.text,
-                                canvas,
-                                icon_x,
-                                icon_y,
-                                icon_size,
-                                &title,
-                                scale,
-                            );
-                        }
-                    } else {
-                        title_x = rect.x + 10.0 * scale;
-                        title_width = rect.w - 20.0 * scale;
-                    }
-
-                    if self.options.multi_select {
-                        let marked = self.marked_rows.contains(&hit.index);
-                        let check = if marked { "[x] " } else { "[ ] " };
-                        let w = self.text.draw(canvas, check, title_x, rect.y + (rect.h - font * 1.25) / 2.0,
-                            font, rgba(colors.accent), title_width);
-                        title_x += w;
-                        title_width = (title_width - w).max(0.0);
-                    }
-                    let title_y = rect.y + (rect.h - font * 1.25) / 2.0;
-                    if !subtitle.is_empty() && rect.h > font * 2.0 {
-                        let main_y = rect.y + 4.0 * scale;
-                        draw_highlighted(
-                            &mut self.text,
-                            canvas,
-                            &title,
-                            title_x,
-                            main_y,
-                            font,
-                            text_color,
-                            match_color,
-                            &hit.ranges,
-                            title_width,
-                        );
-                        self.text.draw(
-                            canvas,
-                            &subtitle,
-                            title_x,
-                            main_y + font * 1.1,
-                            font * 0.8,
-                            rgba(colors.placeholder),
-                            title_width,
-                        );
-                    } else {
-                        draw_highlighted(
-                            &mut self.text,
-                            canvas,
-                            &title,
-                            title_x,
-                            title_y,
-                            font,
-                            text_color,
-                            match_color,
-                            &hit.ranges,
-                            title_width,
-                        );
-                    }
+                    self.paint_list_row(canvas, &geometry, position, font, scale, &colors);
                 }
             }
             LayoutKind::Grid => {
@@ -1890,12 +1939,442 @@ impl Ui {
                 canvas,
                 mesg,
                 geometry.content.x,
-                if self.options.desktop { geometry.header.y + geometry.header.h + 2.0 * scale } else { geometry.content.y + 2.0 * scale },
+                if self.options.desktop {
+                    geometry.header.y + geometry.header.h + 2.0 * scale
+                } else {
+                    geometry.content.y + 2.0 * scale
+                },
                 font * 0.85,
                 rgba(colors.message),
                 geometry.content.w,
             );
         }
+    }
+
+    fn paint_header(
+        &mut self,
+        canvas: &mut Canvas,
+        geometry: &Geometry,
+        font: f32,
+        scale: f32,
+        colors: &Colors,
+    ) {
+        let prompt = if self.prompt_only {
+            self.options
+                .prompt_only
+                .clone()
+                .unwrap_or_else(|| "> ".to_string())
+        } else {
+            self.options
+                .prompt
+                .clone()
+                .unwrap_or_else(|| self.config.window.prompt.clone())
+        };
+        let counter = if self.options.suggest_engine.is_some() {
+            if self.suggest_state.in_flight > 0 && self.suggest_state.rows.is_empty() {
+                "Searching…".to_owned()
+            } else {
+                String::new()
+            }
+        } else if self.options.multi_select {
+            format!("{} selected", self.marked_rows.len())
+        } else if self.hits.is_empty() {
+            "0 / 0".to_string()
+        } else {
+            format!("{} / {}", self.selection.saturating_add(1), self.hits.len())
+        };
+        let counter_width = self.text.measure(&counter, font * 0.8);
+        let text_y = geometry.header.y + (geometry.header.h - font * 1.25).max(0.0) / 2.0;
+        let prompt_width = self.text.draw(
+            canvas,
+            &prompt,
+            geometry.header.x,
+            text_y,
+            font,
+            rgba(colors.prompt),
+            geometry.header.w,
+        );
+        let query_x = geometry.header.x + prompt_width;
+        let query_width =
+            (geometry.header.w - prompt_width - counter_width - 10.0 * scale).max(0.0);
+        let display_query = if let Some(mask) = self.options.password {
+            mask.to_string().repeat(self.query.chars().count())
+        } else {
+            self.query.clone()
+        };
+        let query_end = if self.query.is_empty() {
+            let placeholder = self
+                .options
+                .placeholder
+                .clone()
+                .unwrap_or_else(|| self.config.window.placeholder.clone());
+            self.text.draw(
+                canvas,
+                &placeholder,
+                query_x,
+                text_y,
+                font,
+                rgba(colors.placeholder),
+                query_width,
+            );
+            query_x
+        } else {
+            if self.query_selected_all {
+                let w = self.text.measure(&display_query, font).min(query_width);
+                canvas.fill_rect(query_x, text_y, w, font * 1.25, rgba(colors.selection));
+            }
+            let end = self.text.draw(
+                canvas,
+                &display_query,
+                query_x,
+                text_y,
+                font,
+                rgba(colors.input),
+                query_width,
+            );
+            query_x + end
+        };
+        let cursor_x = if self.query.is_empty() {
+            query_x
+        } else {
+            let prefix = if let Some(mask) = self.options.password {
+                mask.to_string()
+                    .repeat(self.query[..self.cursor].chars().count())
+            } else {
+                self.query[..self.cursor].to_owned()
+            };
+            (query_x + self.text.measure(&prefix, font)).min(query_end)
+        };
+        let cursor_height = font * 1.2;
+        canvas.fill_rect(
+            cursor_x + 1.0,
+            text_y,
+            (2.0 * scale).max(1.0),
+            cursor_height,
+            rgba(colors.prompt),
+        );
+        self.ime_cursor = Some((
+            cursor_x as i32,
+            text_y as i32,
+            (2.0 * scale).max(1.0) as i32,
+            cursor_height as i32,
+        ));
+        if !self.preedit.is_empty() {
+            let preedit_x = cursor_x + 3.0 * scale;
+            let preedit_width = (query_x + query_width - preedit_x).max(0.0);
+            let width = self.text.draw(
+                canvas,
+                &self.preedit,
+                preedit_x,
+                text_y,
+                font,
+                rgba(colors.accent),
+                preedit_width,
+            );
+            canvas.fill_rect(
+                preedit_x,
+                text_y + font * 1.28,
+                width.max(1.0),
+                1.5 * scale,
+                rgba(colors.accent),
+            );
+        }
+        self.text.draw(
+            canvas,
+            &counter,
+            geometry.header.x + geometry.header.w - counter_width,
+            text_y,
+            font * 0.8,
+            rgba(colors.counter),
+            counter_width,
+        );
+    }
+
+    fn paint_selection(
+        &mut self,
+        canvas: &mut Canvas,
+        geometry: &Geometry,
+        scale: f32,
+        colors: &Colors,
+    ) {
+        let selection_radius = if self.config.window.selection_radius > 0.0 {
+            self.config.window.selection_radius * scale
+        } else {
+            8.0 * scale
+        };
+        if self.selection < self.hits.len() {
+            let mut index = self.selection as f32;
+            if let Some((from, to, start)) = self.selection_anim {
+                let t = (start.elapsed().as_secs_f32() * 1000.0 / 90.0).clamp(0.0, 1.0);
+                let eased = t * t * (3.0 - 2.0 * t);
+                index = from + (to - from) * eased;
+            }
+            let y = geometry.content.y + (index - self.scroll as f32) * geometry.row_height + 1.0;
+            let x = geometry.content.x;
+            let w = geometry.content.w;
+            let h = (geometry.row_height - 2.0).max(1.0);
+            if self.config.effects.selection_glow {
+                let accent = colors.accent;
+                canvas.stroke_round_rect(
+                    x - 1.0 * scale,
+                    y,
+                    w + 2.0 * scale,
+                    h,
+                    selection_radius + 1.0 * scale,
+                    1.0 * scale,
+                    Rgba(accent.0, accent.1, accent.2, 40),
+                );
+                canvas.stroke_round_rect(
+                    x,
+                    y + 0.5 * scale,
+                    w,
+                    h - 1.0 * scale,
+                    selection_radius,
+                    1.0 * scale,
+                    Rgba(accent.0, accent.1, accent.2, 70),
+                );
+            }
+            canvas.fill_round_rect(x, y, w, h, selection_radius, rgba(colors.selection));
+            if self.config.window.selection_bar {
+                canvas.fill_round_rect(
+                    x + 2.0 * scale,
+                    y + 6.0 * scale,
+                    3.0 * scale,
+                    (h - 12.0 * scale).max(2.0),
+                    1.5 * scale,
+                    rgba(colors.accent),
+                );
+            }
+        }
+    }
+
+    fn paint_list_row(
+        &mut self,
+        canvas: &mut Canvas,
+        geometry: &Geometry,
+        position: usize,
+        font: f32,
+        scale: f32,
+        colors: &Colors,
+    ) {
+        let hit = self.hits[position].clone();
+        let rect = geometry.list_row_rect(position, self.scroll);
+        let selected = position == self.selection;
+        let text_color = if selected {
+            rgba(colors.selection_text)
+        } else {
+            rgba(colors.text)
+        };
+        let match_color = if selected {
+            rgba(colors.selection_match)
+        } else {
+            rgba(colors.matched)
+        };
+        let icon_size = self.config.window.icon_size * scale;
+        let icon_x = rect.x + 10.0 * scale;
+        let icon_y = rect.y + (rect.h - icon_size) / 2.0;
+        let title = self.hit_title(&hit);
+        let subtitle = self.hit_subtitle(&hit);
+        let mut title_x = icon_x + icon_size + 10.0 * scale;
+        let mut title_width = rect.x + rect.w - title_x - 8.0 * scale;
+
+        if !self.options.no_icons {
+            let icon = if let Some(items) = &self.dmenu {
+                if self.bookmark_picker() {
+                    items
+                        .get(hit.index)
+                        .and_then(|line| line.split('\t').nth(3))
+                        .and_then(|name| self.icons.load(name, icon_size as u32))
+                } else if self.options.desktop {
+                    items
+                        .get(hit.index)
+                        .and_then(|line| line.split_once('\0'))
+                        .and_then(|(_, meta)| {
+                            let mut fields = meta.split('\x1f');
+                            while let Some(key) = fields.next() {
+                                let value = fields.next()?;
+                                if key == "icon" {
+                                    return Some(value);
+                                }
+                            }
+                            None
+                        })
+                        .and_then(|names| {
+                            names
+                                .split(',')
+                                .find_map(|name| self.icons.load(name, icon_size as u32))
+                        })
+                } else {
+                    None
+                }
+            } else if self.mode == Mode::Apps {
+                self.apps
+                    .get(hit.index)
+                    .and_then(|app| app.icon.as_deref())
+                    .and_then(|name| self.icons.load(name, icon_size as u32))
+            } else {
+                None
+            };
+            if let Some(icon) = icon {
+                if self.config.window.icon_background {
+                    canvas.fill_round_rect(
+                        icon_x - 4.0 * scale,
+                        icon_y - 4.0 * scale,
+                        icon_size + 8.0 * scale,
+                        icon_size + 8.0 * scale,
+                        6.0 * scale,
+                        rgba(colors.icon_tile),
+                    );
+                }
+                canvas.blit(&icon, icon_x as i32, icon_y as i32);
+            } else {
+                draw_monogram(
+                    &mut self.text,
+                    canvas,
+                    icon_x,
+                    icon_y,
+                    icon_size,
+                    &title,
+                    scale,
+                );
+            }
+        } else {
+            title_x = rect.x + 10.0 * scale;
+            title_width = rect.w - 20.0 * scale;
+        }
+
+        if self.options.multi_select {
+            let marked = self.marked_rows.contains(&hit.index);
+            let check = if marked { "[x] " } else { "[ ] " };
+            let w = self.text.draw(
+                canvas,
+                check,
+                title_x,
+                rect.y + (rect.h - font * 1.25) / 2.0,
+                font,
+                rgba(colors.accent),
+                title_width,
+            );
+            title_x += w;
+            title_width = (title_width - w).max(0.0);
+        }
+        let title_y = rect.y + (rect.h - font * 1.25) / 2.0;
+        if !subtitle.is_empty() && rect.h > font * 2.0 {
+            let main_y = rect.y + 4.0 * scale;
+            draw_highlighted(
+                &mut self.text,
+                canvas,
+                &title,
+                title_x,
+                main_y,
+                font,
+                text_color,
+                match_color,
+                &hit.ranges,
+                title_width,
+            );
+            self.text.draw(
+                canvas,
+                &subtitle,
+                title_x,
+                main_y + font * 1.1,
+                font * 0.8,
+                rgba(colors.placeholder),
+                title_width,
+            );
+        } else {
+            draw_highlighted(
+                &mut self.text,
+                canvas,
+                &title,
+                title_x,
+                title_y,
+                font,
+                text_color,
+                match_color,
+                &hit.ranges,
+                title_width,
+            );
+        }
+    }
+
+    fn paint_partial_list(
+        &mut self,
+        canvas: &mut Canvas,
+        scale: f32,
+        rows: [usize; 3],
+        damage: &mut [(u32, u32); 4],
+    ) -> bool {
+        let geometry = self.geometry();
+        self.paint_banded_list(canvas, &geometry, scale, Some(rows), damage)
+    }
+
+    // Header and row paint operations are clipped to disjoint, complete scanline
+    // bands. Partial repaint never depends on the contents of another SHM slot.
+    fn paint_banded_list(
+        &mut self,
+        canvas: &mut Canvas,
+        geometry: &Geometry,
+        scale: f32,
+        dirty: Option<[usize; 3]>,
+        damage: &mut [(u32, u32); 4],
+    ) -> bool {
+        let border = (self.config.window.border_width * scale).ceil().max(0.0) as u32;
+        let bottom = canvas.height.saturating_sub(border);
+        let font = self.config.font_size * scale;
+        let colors = self.config.colors.clone();
+        let width = canvas.width.saturating_sub(border.saturating_mul(2));
+        let end = (self.scroll + geometry.visible_rows().max(1)).min(self.hits.len());
+        let scroll = self.scroll;
+        let boundary = |pos: usize| -> u32 {
+            (geometry.content.y + (pos - scroll) as f32 * geometry.row_height)
+                .round()
+                .clamp(0.0, bottom as f32) as u32
+        };
+        let first = boundary(self.scroll);
+        if width == 0 || first <= border || end <= self.scroll || boundary(end) <= first {
+            return false;
+        }
+        let clear = |band: &mut Canvas, top: u32, bottom: u32| {
+            band.fill_rect(
+                border as f32,
+                top as f32,
+                width as f32,
+                (bottom - top) as f32,
+                rgba(colors.background),
+            );
+        };
+        let Some(mut header) = canvas.band(border, first) else {
+            return false;
+        };
+        if dirty.is_some() {
+            clear(&mut header, border, first);
+            damage[0] = (border, first);
+        }
+        self.paint_header(&mut header, geometry, font, scale, &colors);
+        let mut damage_index = 1;
+        for pos in self.scroll..end {
+            if dirty.is_some_and(|rows| !rows.contains(&pos)) {
+                continue;
+            }
+            let top = boundary(pos);
+            let bottom = boundary(pos + 1);
+            let Some(mut band) = canvas.band(top, bottom) else {
+                return false;
+            };
+            if dirty.is_some() {
+                clear(&mut band, top, bottom);
+                if damage_index < damage.len() {
+                    damage[damage_index] = (top, bottom);
+                    damage_index += 1;
+                }
+            }
+            if pos == self.selection {
+                self.paint_selection(&mut band, geometry, scale, &colors);
+            }
+            self.paint_list_row(&mut band, geometry, pos, font, scale, &colors);
+        }
+        true
     }
 
     fn prioritize_preview(&mut self, size: u32) {
@@ -2357,13 +2836,13 @@ impl Ui {
 
     fn set_fallback_cursor(&mut self, serial: u32) {
         if self.cursor_buffer.is_none() {
-            let Some(pool) = self.pool.as_mut() else { return; };
-            let (buffer, canvas) =
-                match pool.create_buffer(24, 24, 96, wl_shm::Format::Argb8888)
-                {
-                    Ok(values) => values,
-                    Err(_) => return,
-                };
+            let Some(pool) = self.pool.as_mut() else {
+                return;
+            };
+            let (buffer, canvas) = match pool.create_buffer(24, 24, 96, wl_shm::Format::Argb8888) {
+                Ok(values) => values,
+                Err(_) => return,
+            };
             canvas.fill(0);
             for row in 0..18usize {
                 let run = row / 2 + 2;
@@ -2463,8 +2942,8 @@ impl Ui {
     }
 
     fn managed_query_editing(&self) -> bool {
-        self.kind() == LayoutKind::List &&
-            (self.options.desktop || self.theme_picker() || self.bookmark_picker())
+        self.kind() == LayoutKind::List
+            && (self.options.desktop || self.theme_picker() || self.bookmark_picker())
     }
 
     fn on_key(&mut self, event: KeyEvent, repeat: bool) {
@@ -2476,32 +2955,61 @@ impl Ui {
         if self.dmenu.is_some() || self.prompt_only {
             let m = self.modifiers;
             let raw = keysym.raw();
-            let normalized = if (65..=90).contains(&raw) { raw + 32 } else { raw };
+            let normalized = if (65..=90).contains(&raw) {
+                raw + 32
+            } else {
+                raw
+            };
             if let Some(code) = self.options.custom_keys.iter().find_map(|(code, k)| {
-                let key = if (65..=90).contains(&k.keysym) { k.keysym + 32 } else { k.keysym };
-                (k.ctrl == m.ctrl && k.alt == m.alt && k.shift == m.shift
-                    && k.logo == m.logo && key == normalized).then_some(*code)
+                let key = if (65..=90).contains(&k.keysym) {
+                    k.keysym + 32
+                } else {
+                    k.keysym
+                };
+                (k.ctrl == m.ctrl
+                    && k.alt == m.alt
+                    && k.shift == m.shift
+                    && k.logo == m.logo
+                    && key == normalized)
+                    .then_some(*code)
             }) {
-                if !repeat { self.selector_output(code); }
+                if !repeat {
+                    self.selector_output(code);
+                }
                 return;
             }
-            if self.options.multi_select && keysym == Keysym::space &&
-                !m.alt && !m.logo && (m.ctrl || !m.shift)
+            if self.options.multi_select
+                && keysym == Keysym::space
+                && !m.alt
+                && !m.logo
+                && (m.ctrl || !m.shift)
             {
                 if !repeat && let Some(hit) = self.hits.get(self.selection) {
-                    if !self.marked_rows.remove(&hit.index) { self.marked_rows.insert(hit.index); }
+                    if !self.marked_rows.remove(&hit.index) {
+                        self.marked_rows.insert(hit.index);
+                    }
                     self.redraw();
                 }
                 return;
             }
-            if self.options.multi_select && keysym == Keysym::Return &&
-                m.shift && !m.ctrl && !m.alt && !m.logo
+            if self.options.multi_select
+                && keysym == Keysym::Return
+                && m.shift
+                && !m.ctrl
+                && !m.alt
+                && !m.logo
             {
-                if !repeat { self.selector_output(0); }
+                if !repeat {
+                    self.selector_output(0);
+                }
                 return;
             }
         }
-        if self.managed_query_editing() && self.modifiers.ctrl && !self.modifiers.alt && !self.modifiers.logo {
+        if self.managed_query_editing()
+            && self.modifiers.ctrl
+            && !self.modifiers.alt
+            && !self.modifiers.logo
+        {
             match keysym {
                 Keysym::a if !self.modifiers.shift => {
                     self.query_selected_all = !self.query.is_empty();
@@ -2514,7 +3022,10 @@ impl Ui {
                         // Reuse the existing Wayland clipboard helper; no launcher daemon.
                         if let Ok(mut child) = Command::new("/usr/bin/wl-copy")
                             .args(["--type", "text/plain;charset=utf-8"])
-                            .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+                            .stdin(Stdio::piped())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn()
                         {
                             if let Some(mut pipe) = child.stdin.take() {
                                 use std::io::Write;
@@ -2579,20 +3090,45 @@ impl Ui {
                 _ => {}
             }
         }
-        if self.theme_picker() && self.modifiers.ctrl && !self.modifiers.alt && !self.modifiers.logo {
+        if self.theme_picker() && self.modifiers.ctrl && !self.modifiers.alt && !self.modifiers.logo
+        {
             match keysym.raw() {
-                0x69 | 0x49 => { if !repeat { self.theme_details = !self.theme_details; self.redraw(); } return; },
-                0x72 | 0x52 => { if !repeat { self.theme_command("sync"); } return; },
-                0x64 | 0x44 => { if !repeat { self.theme_command("delete"); } return; },
+                0x69 | 0x49 => {
+                    if !repeat {
+                        self.theme_details = !self.theme_details;
+                        self.redraw();
+                    }
+                    return;
+                }
+                0x72 | 0x52 => {
+                    if !repeat {
+                        self.theme_command("sync");
+                    }
+                    return;
+                }
+                0x64 | 0x44 => {
+                    if !repeat {
+                        self.theme_command("delete");
+                    }
+                    return;
+                }
                 _ => {}
             }
         }
-        if (self.options.desktop || self.dmenu.is_some()) && !self.modifiers.ctrl && !self.modifiers.alt && !self.modifiers.logo
-            && matches!(keysym.raw(), 0xff09 | 0xfe20) {
+        if (self.options.desktop || self.dmenu.is_some())
+            && !self.modifiers.ctrl
+            && !self.modifiers.alt
+            && !self.modifiers.logo
+            && matches!(keysym.raw(), 0xff09 | 0xfe20)
+        {
             if !self.hits.is_empty() {
                 let previous = self.selection;
                 let backwards = self.modifiers.shift || keysym.raw() == 0xfe20;
-                self.selection = if backwards { (previous + self.hits.len() - 1) % self.hits.len() } else { (previous + 1) % self.hits.len() };
+                self.selection = if backwards {
+                    (previous + self.hits.len() - 1) % self.hits.len()
+                } else {
+                    (previous + 1) % self.hits.len()
+                };
                 self.ensure_visible();
                 self.animate_selection(previous as f32, self.selection as f32);
                 self.redraw();
@@ -2935,7 +3471,15 @@ fn size_for(
     } else {
         auto_gap
     };
-    let chrome = padding * 2.0 + border * 2.0 + header + gap + if options.desktop && options.mesg.is_some() { 23.0 } else { 0.0 };
+    let chrome = padding * 2.0
+        + border * 2.0
+        + header
+        + gap
+        + if options.desktop && options.mesg.is_some() {
+            23.0
+        } else {
+            0.0
+        };
 
     let (default_width, default_height) = match mode {
         Mode::Apps => (config.window.width, config.window.height),
@@ -3026,6 +3570,91 @@ fn size_for(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RepaintScope {
+    Full,
+    SelectionOnly { previous: usize, current: usize },
+}
+
+impl RepaintScope {
+    fn merge(self, next: Self) -> Self {
+        match (self, next) {
+            (Self::SelectionOnly { previous, .. }, Self::SelectionOnly { current, .. }) => {
+                Self::SelectionOnly { previous, current }
+            }
+            _ => Self::Full,
+        }
+    }
+
+    fn dirty_rows(self, stamp: Option<usize>) -> Option<[usize; 3]> {
+        match (self, stamp) {
+            (Self::SelectionOnly { previous, current }, Some(old)) => {
+                Some([old, previous, current])
+            }
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod repaint_tests {
+    use super::RepaintScope;
+
+    #[test]
+    fn rotated_buffers_repair_stale_selection() {
+        for slot_count in [2, 3] {
+            let mut slots = vec![(0usize, [false; 12], 0usize); slot_count];
+            for (_, rows, _) in &mut slots {
+                rows[0] = true;
+            }
+            let mut previous = 0;
+            for (frame, current) in [1, 2, 3, 4, 7, 11, 0, 3, 2, 1].into_iter().enumerate() {
+                let (stamp, rows, header) = &mut slots[frame % slot_count];
+                let scope = RepaintScope::SelectionOnly { previous, current };
+                let dirty = scope.dirty_rows(Some(*stamp)).expect("valid slot stamp");
+                for index in dirty {
+                    rows[index] = index == current;
+                }
+                *header = current;
+                *stamp = current;
+                assert_eq!(*header, current);
+                assert_eq!(rows.iter().filter(|selected| **selected).count(), 1);
+                assert!(rows[current]);
+                previous = current;
+            }
+        }
+    }
+
+    #[test]
+    fn full_repaint_dominates_and_selection_updates_coalesce() {
+        let first = RepaintScope::SelectionOnly {
+            previous: 0,
+            current: 1,
+        };
+        let next = RepaintScope::SelectionOnly {
+            previous: 1,
+            current: 8,
+        };
+        assert_eq!(
+            first.merge(next),
+            RepaintScope::SelectionOnly {
+                previous: 0,
+                current: 8
+            }
+        );
+        assert_eq!(first.merge(RepaintScope::Full), RepaintScope::Full);
+        assert_eq!(RepaintScope::Full.merge(next), RepaintScope::Full);
+        assert_eq!(next.dirty_rows(None), None);
+        assert_eq!(RepaintScope::Full.dirty_rows(Some(0)), None);
+    }
+}
+
+struct ShmSlot {
+    buffer: SlotBuffer,
+    layout_gen: u64,
+    previous_selected: Option<usize>,
+}
+
 struct Ui {
     qh: QueueHandle<Ui>,
     loop_handle: LoopHandle<'static, Ui>,
@@ -3040,6 +3669,7 @@ struct Ui {
     apps: Vec<AppEntry>,
     images: Vec<ImageEntry>,
     hits: Vec<Hit>,
+    previous_app_query: Option<String>,
     query: String,
     cursor: usize,
     query_selected_all: bool,
@@ -3070,7 +3700,10 @@ struct Ui {
     shm: Shm,
     pool: Option<SlotPool>,
     frame_pending: bool,
-    redraw_pending: bool,
+    repaint_pending: Option<RepaintScope>,
+    layout_gen: u64,
+    render_slots: Vec<ShmSlot>,
+    render_size: Option<(u32, u32, wl_shm::Format)>,
     last_navigation: Option<Instant>,
     layer: LayerSurface,
     seats: SeatState,
@@ -3145,9 +3778,7 @@ impl CompositorHandler for Ui {
     ) {
         if surface == self.layer.wl_surface() {
             self.frame_pending = false;
-            if self.redraw_pending {
-                self.redraw();
-            }
+            self.draw_pending();
         }
     }
 

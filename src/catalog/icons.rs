@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Lazy icon-theme lookup and rasterization to tiny-skia pixmaps.
 
-use std::collections::HashMap;
-use std::rc::Rc;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use tiny_skia::Pixmap;
 
@@ -12,9 +12,8 @@ use crate::xdg;
 pub struct IconResolver {
     theme: String,
     roots: Vec<PathBuf>,
-    paths: HashMap<String, Option<PathBuf>>,
-    cache: HashMap<(String, u32), Option<Rc<Pixmap>>>,
-    cache_bytes: usize,
+    paths: HashMap<u32, HashMap<String, Option<Rc<Path>>>>,
+    cache: IconCache,
 }
 
 impl IconResolver {
@@ -28,18 +27,27 @@ impl IconResolver {
             theme: theme.to_string(),
             roots,
             paths: HashMap::new(),
-            cache: HashMap::new(),
-            cache_bytes: 0,
+            cache: IconCache::default(),
         }
     }
 
-    pub fn lookup(&mut self, name: &str, size: u32) -> Option<PathBuf> {
-        let key = format!("{name}|{size}");
-        if let Some(cached) = self.paths.get(&key) {
+    fn lookup(&mut self, name: &str, size: u32) -> Option<Rc<Path>> {
+        if let Some(cached) = self.paths.get(&size).and_then(|paths| paths.get(name)) {
             return cached.clone();
         }
-        let resolved = self.resolve(name, size);
-        self.paths.insert(key, resolved.clone());
+        let resolved = self.resolve(name, size).map(|path| {
+            // Preserve the original format choice for symlinks whose suffix
+            // differs from their target (render_icon dispatches by suffix).
+            let canonical = path
+                .canonicalize()
+                .ok()
+                .filter(|target| target.extension() == path.extension());
+            Rc::<Path>::from(canonical.unwrap_or(path))
+        });
+        self.paths
+            .entry(size)
+            .or_default()
+            .insert(name.to_owned(), resolved.clone());
         resolved
     }
 
@@ -56,12 +64,11 @@ impl IconResolver {
             .strip_suffix(".png")
             .or_else(|| file_name.strip_suffix(".svg"))
             .unwrap_or(file_name);
-        let mut sizes = vec![size];
-        for candidate in [512, 256, 128, 96, 64, 48, 32, 24, 16] {
-            if candidate != size {
-                sizes.push(candidate);
-            }
-        }
+        // Prefer a nearby source at or above the requested size. Preserve
+        // the larger fallback before undersized raster assets: render_png
+        // intentionally does not upscale small originals.
+        let mut sizes = [size, 16, 24, 32, 36, 48, 64, 96, 128, 256, 512];
+        sizes.sort_unstable_by_key(|&candidate| (candidate < size, candidate.abs_diff(size)));
 
         for theme in [self.theme.as_str(), "hicolor"] {
             for root in &self.roots {
@@ -74,7 +81,12 @@ impl IconResolver {
                     }
                     continue;
                 }
+                let mut previous = None;
                 for size in &sizes {
+                    if previous == Some(*size) {
+                        continue;
+                    }
+                    previous = Some(*size);
                     for subdirectory in ["apps", ""] {
                         for extension in ["png", "svg"] {
                             let path = if subdirectory.is_empty() {
@@ -116,24 +128,73 @@ impl IconResolver {
     }
 
     pub fn load(&mut self, name: &str, size: u32) -> Option<Rc<Pixmap>> {
-        let key = (name.to_string(), size);
-        if let Some(cached) = self.cache.get(&key) {
-            return cached.as_ref().map(Rc::clone);
+        let path = self.lookup(name, size)?;
+        self.cache
+            .load(path, size, |path, size| render_icon(path, size).ok())
+    }
+}
+
+const CACHE_BYTES: usize = 2 * 1024 * 1024;
+const CACHE_ENTRIES: usize = 128;
+
+struct CachedIcon {
+    path: Rc<Path>,
+    size: u32,
+    pixels: Option<Rc<Pixmap>>,
+}
+
+impl CachedIcon {
+    fn bytes(&self) -> usize {
+        self.pixels.as_ref().map_or(0, |pixels| pixels.data().len())
+    }
+}
+
+/// Per-invocation LRU. Pixmap owns the final, exact-size premultiplied RGBA
+/// raster; retaining it avoids copying to a second boxed pixel allocation.
+/// Negative decode results share the same canonical path key.
+#[derive(Default)]
+struct IconCache {
+    entries: VecDeque<CachedIcon>,
+    current_bytes: usize,
+}
+
+impl IconCache {
+    fn load(
+        &mut self,
+        path: Rc<Path>,
+        size: u32,
+        decode: impl FnOnce(&Path, u32) -> Option<Pixmap>,
+    ) -> Option<Rc<Pixmap>> {
+        if let Some(index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.size == size && entry.path == path)
+            && let Some(entry) = self.entries.remove(index)
+        {
+            let pixels = entry.pixels.clone();
+            self.entries.push_back(entry);
+            return pixels;
         }
-        let pixmap = self
-            .lookup(name, size)
-            .and_then(|path| render_icon(&path, size).ok()).map(Rc::new);
-        let bytes = pixmap.as_ref().map_or(0, |p| p.data().len());
-        // Bound per-invocation raster storage, including large previews.
-        if self.cache_bytes.saturating_add(bytes) > 4 * 1024 * 1024 || self.cache.len() >= 512 {
-            self.cache.clear();
-            self.cache_bytes = 0;
+        let pixels = decode(&path, size).map(Rc::new);
+        let entry = CachedIcon {
+            path,
+            size,
+            pixels: pixels.clone(),
+        };
+        let bytes = entry.bytes();
+        // An oversized preview must not evict any of the row icons.
+        if bytes > CACHE_BYTES {
+            return pixels;
         }
-        if bytes <= 4 * 1024 * 1024 {
-            self.cache_bytes += bytes;
-            self.cache.insert(key, pixmap.as_ref().map(Rc::clone));
+        while self.current_bytes + bytes > CACHE_BYTES || self.entries.len() >= CACHE_ENTRIES {
+            let Some(old) = self.entries.pop_front() else {
+                break;
+            };
+            self.current_bytes -= old.bytes();
         }
-        pixmap
+        self.current_bytes += bytes;
+        self.entries.push_back(entry);
+        pixels
     }
 }
 
@@ -147,6 +208,8 @@ fn render_icon(path: &Path, size: u32) -> Result<Pixmap, String> {
 }
 
 fn render_svg(bytes: &[u8], size: u32) -> Result<Pixmap, String> {
+    // resvg is built without default features (including text/system-fonts).
+    // Parse once and render directly into the requested-size pixmap.
     let tree = resvg::usvg::Tree::from_data(bytes, &resvg::usvg::Options::default())
         .map_err(|err| err.to_string())?;
     let mut pixmap = Pixmap::new(size, size).ok_or_else(|| "cannot allocate icon".to_string())?;
@@ -172,7 +235,7 @@ fn render_png(bytes: &[u8], size: u32) -> Result<Pixmap, String> {
         &rgba,
         target_w,
         target_h,
-        image::imageops::FilterType::Lanczos3,
+        image::imageops::FilterType::Triangle,
     );
     let mut pixmap = Pixmap::new(size, size).ok_or_else(|| "cannot allocate icon".to_string())?;
     let dx = (size - target_w) / 2;
@@ -198,6 +261,80 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bounded_lru_reuses_hits_and_evicts_oldest() {
+        use std::cell::Cell;
+        let mut cache = IconCache::default();
+        let calls = Cell::new(0);
+        let decode = |_: &Path, size| {
+            calls.set(calls.get() + 1);
+            Pixmap::new(size, size)
+        };
+        let path = |name: &str| Rc::<Path>::from(Path::new(name));
+        for name in ["a", "b"] {
+            cache.load(path(name), 512, decode).expect("raster");
+        }
+        assert_eq!(cache.current_bytes, CACHE_BYTES);
+        let a = cache.load(path("a"), 512, decode).expect("hit");
+        assert_eq!(calls.get(), 2);
+        cache.load(path("c"), 512, decode).expect("raster");
+        assert_eq!(cache.current_bytes, CACHE_BYTES);
+        assert!(Rc::ptr_eq(
+            &a,
+            &cache.load(path("a"), 512, decode).expect("hit")
+        ));
+        assert_eq!(calls.get(), 3);
+        cache.load(path("b"), 512, decode).expect("evicted");
+        assert_eq!(calls.get(), 4);
+        assert!(cache.current_bytes <= CACHE_BYTES);
+        let before = cache.current_bytes;
+        cache
+            .load(path("oversize"), 1024, decode)
+            .expect("transient raster");
+        assert_eq!(cache.current_bytes, before);
+    }
+
+    #[test]
+    fn missing_icon_decodes_are_cached_and_bounded() {
+        let mut cache = IconCache::default();
+        let path = Rc::<Path>::from(Path::new("missing"));
+        assert!(cache.load(path.clone(), 36, |_, _| None).is_none());
+        assert!(
+            cache
+                .load(path, 36, |_, _| panic!("negative hit must not decode"))
+                .is_none()
+        );
+        for i in 0..256 {
+            cache.load(
+                Rc::<Path>::from(PathBuf::from(i.to_string())),
+                36,
+                |_, _| None,
+            );
+        }
+        assert_eq!(cache.current_bytes, 0);
+        assert_eq!(cache.entries.len(), CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn aliases_share_scaled_raster_at_same_size() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let target = root.path().join("original.png");
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([10, 20, 30, 255]))
+            .save(&target)
+            .expect("fixture");
+        let alias = root.path().join("alias.png");
+        std::os::unix::fs::symlink(&target, &alias).expect("alias");
+        let mut resolver = IconResolver::new("Test");
+        let first = resolver
+            .load(target.to_str().expect("path"), 16)
+            .expect("icon");
+        let second = resolver
+            .load(alias.to_str().expect("path"), 16)
+            .expect("icon");
+        assert!(Rc::ptr_eq(&first, &second));
+        assert_eq!(resolver.cache.current_bytes, 16 * 16 * 4);
+    }
+
+    #[test]
     fn renders_a_system_svg_when_present() {
         let svg = Path::new("/usr/share/icons/hicolor/scalable/apps/kitty.svg");
         if !svg.exists() {
@@ -207,6 +344,62 @@ mod tests {
         let pixmap = resolver.load("kitty", 48).expect("svg icon should render");
         assert_eq!(pixmap.width(), 48);
         assert_eq!(pixmap.height(), 48);
+    }
+
+    #[test]
+    fn near_size_raster_precedes_oversized_fallback() {
+        let root = tempfile::tempdir().expect("temp dir");
+        for size in [48, 256, 512] {
+            let dir = root.path().join(format!("TestTheme/{size}x{size}/apps"));
+            std::fs::create_dir_all(&dir).expect("fixture directory");
+            image::RgbaImage::from_pixel(size, size, image::Rgba([25, 50, 75, 255]))
+                .save(dir.join("demo.png"))
+                .expect("fixture");
+        }
+        let resolver = IconResolver {
+            theme: "TestTheme".into(),
+            roots: vec![root.path().to_owned()],
+            paths: HashMap::new(),
+            cache: IconCache::default(),
+        };
+        assert!(
+            resolver
+                .resolve("demo", 36)
+                .expect("near")
+                .ends_with("48x48/apps/demo.png")
+        );
+        assert!(
+            resolver
+                .resolve("demo", 136)
+                .expect("preview")
+                .ends_with("256x256/apps/demo.png")
+        );
+    }
+
+    #[test]
+    fn svg_renders_at_requested_size() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512"><rect width="512" height="512" fill="red"/></svg>"#;
+        let icon = render_svg(svg, 36).expect("valid SVG");
+        assert_eq!((icon.width(), icon.height()), (36, 36));
+        assert_eq!(&icon.data()[..4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn malformed_and_missing_icons_return_none() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let mut resolver = IconResolver::new("TestTheme");
+        for name in ["bad.svg", "bad.png"] {
+            let path = root.path().join(name);
+            std::fs::write(&path, b"invalid icon").expect("fixture");
+            let name = path.to_str().expect("path");
+            assert!(resolver.load(name, 36).is_none());
+            assert!(resolver.load(name, 36).is_none());
+        }
+        assert!(
+            resolver
+                .load(root.path().join("absent.png").to_str().expect("path"), 36)
+                .is_none()
+        );
     }
 
     #[test]
@@ -221,8 +414,7 @@ mod tests {
             theme: "TestTheme".into(),
             roots: vec![root.path().join("icons")],
             paths: HashMap::new(),
-            cache: HashMap::new(),
-            cache_bytes: 0,
+            cache: IconCache::default(),
         };
         let path = resolver.lookup("demo", 48).unwrap();
         assert!(path.ends_with("48x48/apps/demo.png"));

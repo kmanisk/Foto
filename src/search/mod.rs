@@ -151,6 +151,44 @@ pub fn fuzzy_match(
     Some((score, ranges))
 }
 
+// Return the single byte span without allocating a vector for unsuccessful
+// fields or non-title matches. Preserve the original Unicode per-char folding.
+fn substring_span(haystack: &str, needle: &str, smart_case: bool) -> Option<(i32, (usize, usize))> {
+    if needle.is_empty() {
+        return Some((0, (0, 0)));
+    }
+    let sensitive = case_sensitive(needle, smart_case);
+    if haystack.is_ascii() && needle.is_ascii() {
+        let needle = needle.as_bytes();
+        let start = haystack.as_bytes().windows(needle.len()).position(|part| {
+            if sensitive {
+                part == needle
+            } else {
+                part.eq_ignore_ascii_case(needle)
+            }
+        })?;
+        let score = 80 + (needle.len() as i32 * 2) - (start as i32).min(30);
+        return Some((score, (start, start + needle.len())));
+    }
+    let count = needle.chars().count();
+    for (index, (start, _)) in haystack.char_indices().enumerate() {
+        let mut chars = haystack[start..].char_indices();
+        let mut end = start;
+        let matches = needle.chars().all(|b| {
+            let Some((offset, a)) = chars.next() else {
+                return false;
+            };
+            end = start + offset + a.len_utf8();
+            eq_char(a, b, sensitive)
+        });
+        if matches {
+            let score = 80 + (count as i32 * 2) - (index as i32).min(30);
+            return Some((score, (start, end)));
+        }
+    }
+    None
+}
+
 pub fn substring_match(
     haystack: &str,
     needle: &str,
@@ -159,29 +197,7 @@ pub fn substring_match(
     if needle.is_empty() {
         return Some((0, Vec::new()));
     }
-    let sensitive = case_sensitive(needle, smart_case);
-    let hay: Vec<(usize, char)> = haystack.char_indices().collect();
-    let nd: Vec<char> = needle.chars().collect();
-    if nd.len() > hay.len() {
-        return None;
-    }
-    let mut start = None;
-    for candidate in 0..=(hay.len() - nd.len()) {
-        let matches = hay[candidate..candidate + nd.len()]
-            .iter()
-            .zip(nd.iter())
-            .all(|((_, a), b)| eq_char(*a, *b, sensitive));
-        if matches {
-            start = Some(candidate);
-            break;
-        }
-    }
-    let start = start?;
-    let byte_start = hay[start].0;
-    let last = hay[start + nd.len() - 1];
-    let byte_end = last.0 + last.1.len_utf8();
-    let score = 80 + (nd.len() as i32 * 2) - (start as i32).min(30);
-    Some((score, vec![(byte_start, byte_end)]))
+    substring_span(haystack, needle, smart_case).map(|(score, span)| (score, vec![span]))
 }
 
 pub fn exact_match(
@@ -221,12 +237,26 @@ pub fn score_app(query: &Query, app: &AppEntry) -> Option<Hit> {
             ranges: Vec::new(),
         });
     }
-    let keywords = app.keywords.join(" ");
-    let exec_joined = app.argv.join(" ");
+    // The desktop launcher searches name and generic only; do not join
+    // disabled fields on every key event.
+    let keywords = if query.fields.iter().any(|f| f == "keywords") {
+        app.keywords.join(" ")
+    } else {
+        String::new()
+    };
+    let exec_joined = if query.fields.iter().any(|f| f == "exec") {
+        app.argv.join(" ")
+    } else {
+        String::new()
+    };
     let mut total = 0i32;
     let mut title_ranges = Vec::new();
     for token in &query.tokens {
-        let mut best: Option<(i32, Vec<(usize, usize)>, bool)> = None;
+        enum Ranges {
+            Single((usize, usize)),
+            Multiple(Vec<(usize, usize)>),
+        }
+        let mut best: Option<(i32, Ranges, bool)> = None;
         let fields = [
             ("name", app.name.as_str(), 1.0, true),
             ("generic", app.generic.as_str(), 0.55, false),
@@ -238,7 +268,14 @@ pub fn score_app(query: &Query, app: &AppEntry) -> Option<Hit> {
             if field.is_empty() || !query.fields.iter().any(|f| f == name) {
                 continue;
             }
-            if let Some((score, ranges)) = match_field(field, token, query.mode, query.smart_case) {
+            let matched = if query.mode == MatchMode::Substring {
+                substring_span(field, token, query.smart_case)
+                    .map(|(score, span)| (score, Ranges::Single(span)))
+            } else {
+                match_field(field, token, query.mode, query.smart_case)
+                    .map(|(score, ranges)| (score, Ranges::Multiple(ranges)))
+            };
+            if let Some((score, ranges)) = matched {
                 let weighted = (score as f32 * weight) as i32;
                 if best
                     .as_ref()
@@ -252,7 +289,10 @@ pub fn score_app(query: &Query, app: &AppEntry) -> Option<Hit> {
         let (score, ranges, from_title) = best?;
         total += score;
         if from_title && title_ranges.is_empty() {
-            title_ranges = ranges;
+            title_ranges = match ranges {
+                Ranges::Single(span) => vec![span],
+                Ranges::Multiple(ranges) => ranges,
+            };
         }
     }
     Some(Hit {
@@ -286,6 +326,40 @@ pub fn score_image(query: &Query, name: &str) -> Option<Hit> {
     })
 }
 
+fn compare_names(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        a.bytes()
+            .map(|v| v.to_ascii_lowercase())
+            .cmp(b.bytes().map(|v| v.to_ascii_lowercase()))
+    } else {
+        // str::to_lowercase has context-sensitive Unicode behavior. Keep it
+        // for non-ASCII rather than changing ordering with per-char folding.
+        a.to_lowercase().cmp(&b.to_lowercase())
+    }
+}
+
+/// Prefix extension in substring mode cannot introduce a match which did
+/// not satisfy the previous query. Exact matching is explicitly excluded.
+pub fn can_narrow(old: &str, new: &str, mode: MatchMode) -> bool {
+    mode == MatchMode::Substring && !old.trim().is_empty() && new.starts_with(old)
+}
+
+pub fn rerank_apps(apps: &[AppEntry], query: &Query, usage: &Usage, hits: &mut Vec<Hit>) {
+    hits.retain_mut(|previous| {
+        let Some(app) = apps.get(previous.index) else {
+            return false;
+        };
+        let Some(mut hit) = score_app(query, app) else {
+            return false;
+        };
+        hit.index = previous.index;
+        hit.score += usage.boost(&app.id) as i32;
+        *previous = hit;
+        true
+    });
+    sort_hits(apps, hits);
+}
+
 pub fn rank_apps(apps: &[AppEntry], query: &Query, usage: &Usage) -> Vec<Hit> {
     let mut hits: Vec<Hit> = apps
         .iter()
@@ -297,15 +371,18 @@ pub fn rank_apps(apps: &[AppEntry], query: &Query, usage: &Usage) -> Vec<Hit> {
             Some(hit)
         })
         .collect();
-    hits.sort_by(|a, b| {
-        b.score.cmp(&a.score).then_with(|| {
-            apps[a.index]
-                .name
-                .to_lowercase()
-                .cmp(&apps[b.index].name.to_lowercase())
-        })
-    });
+    sort_hits(apps, &mut hits);
     hits
+}
+
+fn sort_hits(apps: &[AppEntry], hits: &mut [Hit]) {
+    hits.sort_unstable_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| compare_names(&apps[a.index].name, &apps[b.index].name))
+            // Original stable sort preserved catalog order for equal names.
+            .then_with(|| a.index.cmp(&b.index))
+    });
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -484,6 +561,348 @@ mod tests {
             only_show_in: Vec::new(),
             not_show_in: Vec::new(),
             try_exec: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod substring_parity_tests {
+    use super::*;
+
+    fn substring_reference(
+        haystack: &str,
+        needle: &str,
+        smart_case: bool,
+    ) -> Option<(i32, Vec<(usize, usize)>)> {
+        if needle.is_empty() {
+            return Some((0, Vec::new()));
+        }
+        let sensitive = case_sensitive(needle, smart_case);
+        let hay: Vec<(usize, char)> = haystack.char_indices().collect();
+        let nd: Vec<char> = needle.chars().collect();
+        if nd.len() > hay.len() {
+            return None;
+        }
+        let mut start = None;
+        for candidate in 0..=(hay.len() - nd.len()) {
+            let matches = hay[candidate..candidate + nd.len()]
+                .iter()
+                .zip(nd.iter())
+                .all(|((_, a), b)| eq_char(*a, *b, sensitive));
+            if matches {
+                start = Some(candidate);
+                break;
+            }
+        }
+        let start = start?;
+        let byte_start = hay[start].0;
+        let last = hay[start + nd.len() - 1];
+        let byte_end = last.0 + last.1.len_utf8();
+        let score = 80 + (nd.len() as i32 * 2) - (start as i32).min(30);
+        Some((score, vec![(byte_start, byte_end)]))
+    }
+
+    #[test]
+    fn ascii_and_unicode_spans_match_reference() {
+        let words = [
+            "",
+            "A",
+            "a",
+            "FIREfox",
+            "Firefox",
+            "Web Browser",
+            "Café",
+            "CAFÉ",
+            "İstanbul",
+            "Straße",
+            "Σίσυφος",
+            "αβ猫",
+            "e\u{0301}",
+            "👩‍💻",
+            "a\u{0301}BC",
+            "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxFoo",
+        ];
+        for hay in words {
+            for needle in words {
+                for smart in [false, true] {
+                    assert_eq!(
+                        substring_match(hay, needle, smart),
+                        substring_reference(hay, needle, smart),
+                        "{hay:?}, {needle:?}, {smart}"
+                    );
+                }
+            }
+        }
+        // All contiguous UTF-8 substrings, including one-byte and multibyte boundaries.
+        for hay in words {
+            let ends: Vec<_> = hay
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain(std::iter::once(hay.len()))
+                .collect();
+            for &start in &ends {
+                for &end in &ends {
+                    if start > end {
+                        continue;
+                    }
+                    let needle = &hay[start..end];
+                    for smart in [false, true] {
+                        assert_eq!(
+                            substring_match(hay, needle, smart),
+                            substring_reference(hay, needle, smart)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sort_order_preserves_original_lowercase_semantics() {
+        let words = [
+            "a", "A", "Z", "z", "Σ", "ΟΣ", "ος", "οσ", "İ", "i", "Café", "CAFE",
+        ];
+        for a in words {
+            for b in words {
+                assert_eq!(compare_names(a, b), a.to_lowercase().cmp(&b.to_lowercase()));
+            }
+        }
+    }
+    fn score_app_reference(query: &Query, app: &AppEntry) -> Option<Hit> {
+        if query.is_empty() {
+            return Some(Hit {
+                index: 0,
+                score: 0,
+                ranges: Vec::new(),
+            });
+        }
+        let keywords = app.keywords.join(" ");
+        let exec_joined = app.argv.join(" ");
+        let mut total = 0i32;
+        let mut title_ranges = Vec::new();
+        for token in &query.tokens {
+            type FieldMatch = (i32, Vec<(usize, usize)>, bool);
+            let mut best: Option<FieldMatch> = None;
+            let fields = [
+                ("name", app.name.as_str(), 1.0, true),
+                ("generic", app.generic.as_str(), 0.55, false),
+                ("comment", app.comment.as_str(), 0.55, false),
+                ("keywords", keywords.as_str(), 0.55, false),
+                ("exec", exec_joined.as_str(), 0.35, false),
+            ];
+            for (name, field, weight, is_title) in fields {
+                if field.is_empty() || !query.fields.iter().any(|f| f == name) {
+                    continue;
+                }
+                if let Some((score, ranges)) = if query.mode == MatchMode::Substring {
+                    substring_reference(field, token, query.smart_case)
+                } else {
+                    match_field(field, token, query.mode, query.smart_case)
+                } {
+                    let weighted = (score as f32 * weight) as i32;
+                    if best
+                        .as_ref()
+                        .map(|(best_score, _, _)| weighted > *best_score)
+                        .unwrap_or(true)
+                    {
+                        best = Some((weighted, ranges, is_title));
+                    }
+                }
+            }
+            let (score, ranges, from_title) = best?;
+            total += score;
+            if from_title && title_ranges.is_empty() {
+                title_ranges = ranges;
+            }
+        }
+        Some(Hit {
+            index: 0,
+            score: total,
+            ranges: title_ranges,
+        })
+    }
+
+    fn rank_apps_reference(apps: &[AppEntry], query: &Query, usage: &Usage) -> Vec<Hit> {
+        let mut hits: Vec<Hit> = apps
+            .iter()
+            .enumerate()
+            .filter_map(|(index, app)| {
+                let mut hit = score_app_reference(query, app)?;
+                hit.index = index;
+                hit.score += usage.boost(&app.id) as i32;
+                Some(hit)
+            })
+            .collect();
+        hits.sort_by(|a, b| {
+            b.score.cmp(&a.score).then_with(|| {
+                apps[a.index]
+                    .name
+                    .to_lowercase()
+                    .cmp(&apps[b.index].name.to_lowercase())
+            })
+        });
+        hits
+    }
+
+    fn assert_same(a: &[Hit], b: &[Hit]) {
+        assert_eq!(a.len(), b.len());
+        for (left, right) in a.iter().zip(b) {
+            assert_eq!(
+                (left.index, left.score, &left.ranges),
+                (right.index, right.score, &right.ranges)
+            );
+        }
+    }
+    fn fixture_apps() -> Vec<AppEntry> {
+        let mut apps = crate::catalog::desktop::load_all(false, false);
+        for name in [
+            "Firefox",
+            "firefox",
+            "Café",
+            "CAFÉ",
+            "İstanbul",
+            "Σίσυφος",
+            "日本語",
+            "a\u{0301}bc",
+            "👩‍💻",
+        ] {
+            apps.push(AppEntry {
+                id: name.into(),
+                name: name.into(),
+                generic: "Web Browser".into(),
+                comment: "Example comment".into(),
+                keywords: vec!["internet".into()],
+                icon: None,
+                argv: vec![name.into()],
+                terminal: false,
+                working_dir: None,
+                desktop_file: "/tmp/foto-search-test.desktop".into(),
+                only_show_in: Vec::new(),
+                not_show_in: Vec::new(),
+                try_exec: None,
+            });
+        }
+        apps
+    }
+    #[test]
+    fn ranking_and_incremental_match_full_catalog_on_all_edits() {
+        let apps = fixture_apps();
+        let usage = Usage::default();
+        for smart in [false, true] {
+            let mut config = SearchConfig {
+                mode: MatchMode::Substring,
+                smart_case: smart,
+                ..SearchConfig::default()
+            };
+            for fields in [
+                vec!["name".into(), "generic".into()],
+                vec![
+                    "name".into(),
+                    "generic".into(),
+                    "comment".into(),
+                    "keywords".into(),
+                    "exec".into(),
+                ],
+            ] {
+                config.fields = fields;
+                let mut old = "";
+                let mut hits = Vec::new();
+                for input in [
+                    "",
+                    "f",
+                    "fi",
+                    "fir",
+                    "fire",
+                    "fireF",
+                    "Fire",
+                    "Firef",
+                    "Firefox",
+                    "Firefox ",
+                    "Firefox w",
+                    "Firefox web",
+                    "Firefox",
+                    "c",
+                    "ca",
+                    "caf",
+                    "café",
+                    "CAFÉ",
+                    "İ",
+                    "İs",
+                    "Σ",
+                    "Σί",
+                    "日",
+                    "日本",
+                    "a",
+                    "a\u{0301}",
+                    "👩",
+                    "👩‍💻",
+                    "",
+                ] {
+                    let query = Query::new(input, &config);
+                    let reference = rank_apps_reference(&apps, &query, &usage);
+                    let full = rank_apps(&apps, &query, &usage);
+                    assert_same(&reference, &full);
+                    if can_narrow(old, input, config.mode) {
+                        rerank_apps(&apps, &query, &usage, &mut hits);
+                    } else {
+                        hits = rank_apps(&apps, &query, &usage);
+                    }
+                    assert_same(&full, &hits);
+                    old = input;
+                }
+            }
+        }
+        assert!(!can_narrow("a", "ab", MatchMode::Exact));
+        assert!(!can_narrow("abc", "ab", MatchMode::Substring));
+    }
+
+    #[test]
+    #[ignore = "explicit performance measurement"]
+    fn catalog_rank_microbenchmark() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let apps = fixture_apps();
+        let usage = Usage::default();
+        let config = SearchConfig {
+            mode: MatchMode::Substring,
+            smart_case: false,
+            fields: vec!["name".into(), "generic".into()],
+            ..SearchConfig::default()
+        };
+        let queries = [
+            "w", "wa", "way", "wayd", "waydr", "waydro", "waydroi", "waydroid",
+        ];
+        for repeat in 0..3 {
+            for variant in if repeat % 2 == 0 {
+                [0, 1, 2]
+            } else {
+                [2, 1, 0]
+            } {
+                let start = Instant::now();
+                for _ in 0..600 {
+                    let mut previous = "";
+                    let mut hits = Vec::new();
+                    for input in queries {
+                        let query = Query::new(black_box(input), &config);
+                        hits = match variant {
+                            0 => rank_apps_reference(black_box(&apps), &query, &usage),
+                            1 => rank_apps(black_box(&apps), &query, &usage),
+                            _ if can_narrow(previous, input, config.mode) => {
+                                rerank_apps(&apps, &query, &usage, &mut hits);
+                                hits
+                            }
+                            _ => rank_apps(&apps, &query, &usage),
+                        };
+                        black_box(&hits);
+                        previous = input;
+                    }
+                }
+                println!(
+                    "RANK_BENCH variant={variant} entries={} ms={:.3}",
+                    apps.len(),
+                    start.elapsed().as_secs_f64() * 1000.0
+                );
+            }
         }
     }
 }

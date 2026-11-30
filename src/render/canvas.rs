@@ -16,6 +16,7 @@ pub struct Canvas<'a> {
     pixmap: PixmapMut<'a>,
     pub width: u32,
     pub height: u32,
+    origin_y: i32,
 }
 
 impl<'a> Canvas<'a> {
@@ -26,7 +27,23 @@ impl<'a> Canvas<'a> {
             pixmap,
             width,
             height,
+            origin_y: 0,
         })
+    }
+
+    /// Borrow complete scanlines of this canvas, preserving global drawing coordinates.
+    /// The checked range and exclusive borrow prevent aliasing or touching a busy SHM slot.
+    pub fn band(&mut self, top: u32, bottom: u32) -> Option<Canvas<'_>> {
+        if self.origin_y != 0 || top >= bottom || bottom > self.height {
+            return None;
+        }
+        let stride = (self.width as usize).checked_mul(4)?;
+        let start = (top as usize).checked_mul(stride)?;
+        let end = (bottom as usize).checked_mul(stride)?;
+        let bytes = self.pixmap.data_mut().get_mut(start..end)?;
+        let mut canvas = Canvas::from_bytes(bytes, self.width, bottom - top)?;
+        canvas.origin_y = i32::try_from(top).ok()?;
+        Some(canvas)
     }
 
     #[cfg(test)]
@@ -50,6 +67,7 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn fill_round_rect(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: Rgba) {
+        let y = y - self.origin_y as f32;
         if w <= 0.0 || h <= 0.0 || color.3 == 0 {
             return;
         }
@@ -79,6 +97,7 @@ impl<'a> Canvas<'a> {
         end_color: Rgba,
         angle_degrees: f32,
     ) {
+        debug_assert_eq!(self.origin_y, 0, "gradient requires full canvas");
         if w <= 0.0 || h <= 0.0 {
             return;
         }
@@ -147,6 +166,7 @@ impl<'a> Canvas<'a> {
         width: f32,
         color: Rgba,
     ) {
+        let y = y - self.origin_y as f32;
         if w <= 0.0 || h <= 0.0 || width <= 0.0 {
             return;
         }
@@ -172,7 +192,7 @@ impl<'a> Canvas<'a> {
         if w <= 0.0 || h <= 0.0 || color.3 == 0 {
             return;
         }
-        let Some(rect) = Rect::from_xywh(x, y, w, h) else {
+        let Some(rect) = Rect::from_xywh(x, y - self.origin_y as f32, w, h) else {
             return;
         };
         let mut paint = Paint::default();
@@ -183,6 +203,7 @@ impl<'a> Canvas<'a> {
 
     /// Composite a premultiplied RGBA pixmap at the given position.
     pub fn blit(&mut self, source: &Pixmap, x: i32, y: i32) {
+        let y = y.saturating_sub(self.origin_y);
         let sw = source.width() as i32;
         let sh = source.height() as i32;
         let dw = self.width as i32;
@@ -223,6 +244,7 @@ impl<'a> Canvas<'a> {
 
     /// Blend one straight-alpha pixel onto the premultiplied canvas.
     pub fn blend_pixel(&mut self, x: i32, y: i32, r: u8, g: u8, b: u8, a: u8) {
+        let y = y.saturating_sub(self.origin_y);
         if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 || a == 0 {
             return;
         }

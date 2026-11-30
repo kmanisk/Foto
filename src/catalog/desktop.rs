@@ -25,16 +25,6 @@ pub struct AppEntry {
     pub try_exec: Option<String>,
 }
 
-impl AppEntry {
-    pub fn searchable_subtitle(&self) -> &str {
-        if !self.generic.is_empty() {
-            &self.generic
-        } else {
-            &self.comment
-        }
-    }
-}
-
 #[derive(Debug, Default)]
 pub struct DesktopFile {
     type_: String,
