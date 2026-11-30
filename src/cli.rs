@@ -21,6 +21,10 @@ pub struct Cli {
     #[arg(long, conflicts_with_all = ["bookmarks", "config", "command"])]
     pub desktop: bool,
 
+    /// Native web search engine selector; prints the chosen URL.
+    #[arg(long, conflicts_with_all = ["desktop", "bookmarks", "dmenu", "dmenu0", "prompt_only", "command"])]
+    pub web_search: bool,
+
     /// Additional explicit selector action, CODE:Ctrl+Key (codes 10 through 19).
     #[arg(long = "custom-key", value_parser = parse_custom_key)]
     pub custom_keys: Vec<(i32, crate::config::KeyChord)>,
@@ -43,7 +47,7 @@ pub struct Cli {
 
     /// Live autocomplete for an explicitly chosen web search engine.
     #[arg(long, requires_all = ["desktop", "prompt_only"], conflicts_with = "password",
-        value_parser = ["google", "youtube", "archwiki", "wikipedia", "duckduckgo"])]
+        value_parser = ["google", "youtube", "archwiki", "wikipedia", "duckduckgo", "amazon-in", "amazon-us"])]
     pub suggest_engine: Option<String>,
 
     /// Preserve input ordering in dmenu.

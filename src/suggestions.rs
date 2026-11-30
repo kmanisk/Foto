@@ -22,30 +22,73 @@ pub fn eligible(query: &str) -> bool {
     (2..=256).contains(&q.chars().count()) && !q.chars().any(char::is_control)
         && !q.starts_with("http://") && !q.starts_with("https://") && !q.starts_with("!") && !q.starts_with("www.")
 }
-pub fn fetch(engine: &str, query: &str) -> Vec<String> {
-    if !eligible(query) || !["google", "youtube", "archwiki", "wikipedia", "duckduckgo"].contains(&engine) {
-        return Vec::new();
-    }
-    let Some(home) = dirs::home_dir() else { return Vec::new(); };
-    let helper = home.join(".local/lib/fuzzel_websearch.py");
-    // Bounded lifetime even if DNS or TLS stalls. Query travels via stdin, not argv.
-    let Ok(mut child) = Command::new("/usr/bin/timeout")
-        .args(["--kill-after=1s", "2s", "/usr/bin/python3"])
-        .arg(helper).args(["--suggestions-json", engine])
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else {
-        return Vec::new();
+pub fn supported(engine: &str) -> bool {
+    ["google", "youtube", "archwiki", "wikipedia", "duckduckgo", "amazon-in", "amazon-us"].contains(&engine)
+}
+fn endpoint(engine: &str, query: &str) -> Option<String> {
+    let q = crate::web_search::encode(query);
+    Some(match engine {
+        "google" => format!("https://suggestqueries.google.com/complete/search?client=firefox&q={q}"),
+        "youtube" => format!("https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&q={q}"),
+        "archwiki" => format!("https://wiki.archlinux.org/api.php?action=opensearch&format=json&search={q}"),
+        "wikipedia" => format!("https://en.wikipedia.org/w/api.php?action=opensearch&format=json&search={q}"),
+        "duckduckgo" => format!("https://duckduckgo.com/ac/?q={q}&type=list"),
+        "amazon-in" => format!("https://completion.amazon.co.uk/api/2017/suggestions?limit=8&prefix={q}&suggestion-type=KEYWORD&alias=aps&mid=A21TJRUUN4KGV&lop=en_IN"),
+        "amazon-us" => format!("https://completion.amazon.com/api/2017/suggestions?limit=8&prefix={q}&suggestion-type=KEYWORD&alias=aps&mid=ATVPDKIKX0DER&lop=en_US"),
+        _ => return None,
+    })
+}
+fn decode(engine: &str, data: &[u8]) -> Vec<String> {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(data) else { return Vec::new(); };
+    let values = if matches!(engine, "amazon-in" | "amazon-us") {
+        value.get("suggestions").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.get("value").and_then(|v| v.as_str())).collect::<Vec<_>>()
+    } else if engine == "duckduckgo" && value.get(0).is_some_and(|v| v.is_object()) {
+        value.as_array().into_iter().flatten().filter_map(|v| v.get("phrase").and_then(|v| v.as_str())).collect::<Vec<_>>()
+    } else {
+        value.get(1).and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_str()).collect::<Vec<_>>()
     };
-    if let Some(mut pipe) = child.stdin.take() { let _ = pipe.write_all(query.as_bytes()); }
+    let mut seen = std::collections::HashSet::new();
+    values.into_iter().map(str::trim).filter(|s| !s.is_empty() && s.chars().count() <= 256
+        && !s.chars().any(char::is_control) && seen.insert(*s)).take(8).map(str::to_owned).collect()
+}
+pub fn fetch(engine: &str, query: &str) -> Vec<String> {
+    if !eligible(query) { return Vec::new(); }
+    let Some(url) = endpoint(engine, query) else { return Vec::new(); };
+    // Use the existing system TLS transport, with no interpreter or resident worker.
+    // Pass the encoded query through stdin, never the process command line.
+    let Ok(mut child) = Command::new("curl")
+        .args(["-q", "--silent", "--fail", "--proto", "=https", "--connect-timeout", "1.5",
+            "--max-time", "2", "--max-filesize", "32768", "--user-agent", "Mozilla/5.0", "--config", "-"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else { return Vec::new(); };
+    if let Some(mut pipe) = child.stdin.take() { let _ = writeln!(pipe, "url = \"{url}\""); }
     let Ok(out) = child.wait_with_output() else { return Vec::new(); };
     if !out.status.success() || out.stdout.len() > 32768 { return Vec::new(); }
-    let Ok(rows) = serde_json::from_slice::<Vec<String>>(&out.stdout) else { return Vec::new(); };
-    let mut seen = std::collections::HashSet::new();
-    rows.into_iter().filter(|s| !s.trim().is_empty() && s.chars().count() <= 256
-        && !s.chars().any(char::is_control) && seen.insert(s.clone())).take(8).collect()
+    decode(engine, &out.stdout)
 }
 #[cfg(test)]
 mod tests {
-    use super::eligible;
+    use super::{eligible, decode, endpoint, fetch};
+    #[test]
+    fn provider_formats() {
+        assert_eq!(decode("archwiki", br#"["linux",["Linux","Linux kernel"]]"#), ["Linux","Linux kernel"]);
+        assert_eq!(decode("wikipedia", br#"["linux",["Linux"]]"#), ["Linux"]);
+        assert_eq!(decode("duckduckgo", br#"[{"phrase":"linux mint"},{"phrase":"linux mint"}]"#), ["linux mint"]);
+        assert_eq!(decode("amazon-in", br#"{"suggestions":[{"value":"laptop stand"},{"value":" "}]}"#), ["laptop stand"]);
+        assert!(decode("amazon-us", b"not json").is_empty());
+        assert!(endpoint("amazon-in","laptop & mouse").unwrap().contains("prefix=laptop%20%26%20mouse"));
+        assert!(endpoint("amazon-in","laptop").unwrap().contains("mid=A21TJRUUN4KGV"));
+        assert!(endpoint("amazon-us","laptop").unwrap().contains("mid=ATVPDKIKX0DER"));
+        assert!(endpoint("reddit","linux").is_none());
+    }
+    #[test]
+    #[ignore = "explicit network verification"]
+    fn live_providers() {
+        for (engine,q) in [("google","linux"),("youtube","linux"),("archwiki","linux"),("wikipedia","linux"),("duckduckgo","linux"),("amazon-in","laptop"),("amazon-us","laptop")] {
+            let rows=fetch(engine,q);
+            println!("{engine}: {} suggestions",rows.len());
+            assert!(!rows.is_empty(),"{engine}: no suggestions");
+        }
+    }
     #[test]
     fn requests_only_valid_queries() {
         assert!(!eligible("a"));

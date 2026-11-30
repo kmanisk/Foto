@@ -12,6 +12,7 @@ mod search;
 mod state;
 mod ui;
 mod wallpaper;
+mod web_search;
 mod xdg;
 
 use std::io::Read;
@@ -29,6 +30,9 @@ fn main() {
     let started = Instant::now();
     let cli = Cli::parse();
     init_logging(&cli.log_level);
+    if cli.web_search {
+        std::process::exit(web_search::run(!cli.top));
+    }
     if cli.desktop {
         std::process::exit(desktop_menu::run(&cli, started));
     }
