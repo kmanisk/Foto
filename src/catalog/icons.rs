@@ -2,6 +2,7 @@
 //! Lazy icon-theme lookup and rasterization to tiny-skia pixmaps.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::path::{Path, PathBuf};
 
 use tiny_skia::Pixmap;
@@ -12,7 +13,8 @@ pub struct IconResolver {
     theme: String,
     roots: Vec<PathBuf>,
     paths: HashMap<String, Option<PathBuf>>,
-    cache: HashMap<(String, u32), Option<Pixmap>>,
+    cache: HashMap<(String, u32), Option<Rc<Pixmap>>>,
+    cache_bytes: usize,
 }
 
 impl IconResolver {
@@ -27,6 +29,7 @@ impl IconResolver {
             roots,
             paths: HashMap::new(),
             cache: HashMap::new(),
+            cache_bytes: 0,
         }
     }
 
@@ -112,15 +115,24 @@ impl IconResolver {
         None
     }
 
-    pub fn load(&mut self, name: &str, size: u32) -> Option<Pixmap> {
+    pub fn load(&mut self, name: &str, size: u32) -> Option<Rc<Pixmap>> {
         let key = (name.to_string(), size);
         if let Some(cached) = self.cache.get(&key) {
-            return cached.clone();
+            return cached.as_ref().map(Rc::clone);
         }
         let pixmap = self
             .lookup(name, size)
-            .and_then(|path| render_icon(&path, size).ok());
-        self.cache.insert(key, pixmap.clone());
+            .and_then(|path| render_icon(&path, size).ok()).map(Rc::new);
+        let bytes = pixmap.as_ref().map_or(0, |p| p.data().len());
+        // Bound per-invocation raster storage, including large previews.
+        if self.cache_bytes.saturating_add(bytes) > 4 * 1024 * 1024 || self.cache.len() >= 512 {
+            self.cache.clear();
+            self.cache_bytes = 0;
+        }
+        if bytes <= 4 * 1024 * 1024 {
+            self.cache_bytes += bytes;
+            self.cache.insert(key, pixmap.as_ref().map(Rc::clone));
+        }
         pixmap
     }
 }
@@ -210,6 +222,7 @@ mod tests {
             roots: vec![root.path().join("icons")],
             paths: HashMap::new(),
             cache: HashMap::new(),
+            cache_bytes: 0,
         };
         let path = resolver.lookup("demo", 48).unwrap();
         assert!(path.ends_with("48x48/apps/demo.png"));

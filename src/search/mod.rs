@@ -21,6 +21,7 @@ pub struct Query {
     pub tokens: Vec<String>,
     pub smart_case: bool,
     pub mode: MatchMode,
+    pub fields: Vec<String>,
 }
 
 impl Query {
@@ -29,6 +30,7 @@ impl Query {
             tokens: input.split_whitespace().map(str::to_string).collect(),
             smart_case: config.smart_case,
             mode: config.mode,
+            fields: config.fields.clone(),
         }
     }
 
@@ -226,13 +228,14 @@ pub fn score_app(query: &Query, app: &AppEntry) -> Option<Hit> {
     for token in &query.tokens {
         let mut best: Option<(i32, Vec<(usize, usize)>, bool)> = None;
         let fields = [
-            (app.name.as_str(), 1.0, true),
-            (app.searchable_subtitle(), 0.55, false),
-            (keywords.as_str(), 0.55, false),
-            (exec_joined.as_str(), 0.35, false),
+            ("name", app.name.as_str(), 1.0, true),
+            ("generic", app.generic.as_str(), 0.55, false),
+            ("comment", app.comment.as_str(), 0.55, false),
+            ("keywords", keywords.as_str(), 0.55, false),
+            ("exec", exec_joined.as_str(), 0.35, false),
         ];
-        for (field, weight, is_title) in fields {
-            if field.is_empty() {
+        for (name, field, weight, is_title) in fields {
+            if field.is_empty() || !query.fields.iter().any(|f| f == name) {
                 continue;
             }
             if let Some((score, ranges)) = match_field(field, token, query.mode, query.smart_case) {
@@ -440,6 +443,10 @@ mod tests {
         };
         assert!(score_app(&query, &app).is_some());
         assert!(score_app(&Query::new("fire zzz", &config()), &app).is_none());
+        let mut restricted = config();
+        restricted.fields = vec!["name".into(), "generic".into()];
+        assert!(score_app(&Query::new("internet", &restricted), &app).is_none());
+        assert!(score_app(&Query::new("web", &restricted), &app).is_some());
     }
 
     #[test]

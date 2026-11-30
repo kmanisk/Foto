@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Thin drawing helpers over tiny-skia.
 
-use tiny_skia::{Paint, PathBuilder, Pixmap, Rect, Stroke};
+use tiny_skia::{Paint, PathBuilder, Pixmap, PixmapMut, Rect, Stroke};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rgba(pub u8, pub u8, pub u8, pub u8);
@@ -12,15 +12,16 @@ impl Rgba {
     }
 }
 
-pub struct Canvas {
-    pub pixmap: Pixmap,
+pub struct Canvas<'a> {
+    pixmap: PixmapMut<'a>,
     pub width: u32,
     pub height: u32,
 }
 
-impl Canvas {
-    pub fn new(width: u32, height: u32) -> Option<Self> {
-        let pixmap = Pixmap::new(width.max(1), height.max(1))?;
+impl<'a> Canvas<'a> {
+    /// Borrow the compositor's writable SHM slot directly.
+    pub fn from_bytes(bytes: &'a mut [u8], width: u32, height: u32) -> Option<Self> {
+        let pixmap = PixmapMut::from_bytes(bytes, width, height)?;
         Some(Self {
             pixmap,
             width,
@@ -28,8 +29,20 @@ impl Canvas {
         })
     }
 
+    #[cfg(test)]
     pub fn data(&self) -> &[u8] {
-        self.pixmap.data()
+        self.pixmap.as_ref().data()
+    }
+
+    /// ARGB8888 on little-endian systems stores bytes as BGRA.
+    pub fn swap_red_blue(&mut self) {
+        for pixel in self.pixmap.data_mut().as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+    }
+
+    pub fn fill(&mut self, color: Rgba) {
+        self.pixmap.fill(color.to_color());
     }
 
     pub fn clear(&mut self) {
@@ -254,7 +267,8 @@ mod tests {
 
     #[test]
     fn fills_and_blends_inside_bounds_only() {
-        let mut canvas = Canvas::new(10, 10).unwrap();
+        let mut pixels = [0; 400];
+        let mut canvas = Canvas::from_bytes(&mut pixels, 10, 10).unwrap();
         canvas.fill_rect(-5.0, -5.0, 40.0, 40.0, Rgba(255, 0, 0, 255));
         let pixel = &canvas.data()[0..4];
         assert_eq!(pixel, &[255, 0, 0, 255]);
@@ -263,6 +277,15 @@ mod tests {
         assert_eq!(&canvas.data()[0..4], &[255, 0, 0, 255]);
         canvas.blend_pixel(0, 0, 0, 0, 255, 255);
         assert_eq!(&canvas.data()[0..4], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn borrowed_raster_channel_conversion_preserves_alpha() {
+        let mut bytes = [0; 8];
+        let mut canvas = Canvas::from_bytes(&mut bytes, 2, 1).unwrap();
+        canvas.fill(Rgba(255, 64, 0, 255));
+        canvas.swap_red_blue();
+        assert_eq!(bytes, [0, 64, 255, 255, 0, 64, 255, 255]);
     }
 
     #[test]

@@ -1,0 +1,45 @@
+config-version 1
+font "Iosevka Nerd Font Mono" size=17
+theme "tokyo-night"
+terminal "footclient"
+namespace "foto-desktop"
+use-bold #false
+icon-theme "Papirus-Dark"
+window {
+    width 336
+    height 300
+    position "center"
+    padding 6
+    radius 0
+    border-width 1
+    icon-size 18
+    row-height 25
+    gap 2
+    selection-radius 0.01
+    selection-bar #false
+    auto-height #false
+    icon-background #false
+    close-on-focus-loss #true
+    animations #true
+    prompt "❯ "
+    placeholder ""
+}
+effects {
+    gradient #false
+    fade #false
+    selection-glow #false
+    top-highlight #false
+}
+search {
+    mode "substring"
+    smart-case #false
+    fields "name" "generic"
+    history #false
+}
+apps {
+    filter-desktop #true
+}
+wallpaper {
+    backend "command"
+    command "/usr/bin/true" "{}"
+}

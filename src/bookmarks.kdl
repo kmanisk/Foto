@@ -1,0 +1,40 @@
+config-version 1
+font "Iosevka Nerd Font Mono" size=17
+theme "tokyo-night"
+namespace "foto-bookmark-picker"
+use-bold #false
+window {
+    width 640
+    height 380
+    position "center"
+    padding 8
+    radius 0
+    border-width 1
+    icon-size 24
+    row-height 32
+    gap 2
+    selection-radius 0.01
+    selection-bar #false
+    auto-height #false
+    icon-background #false
+    close-on-focus-loss #true
+    animations #true
+    prompt "Bookmarks: "
+    placeholder "Search bookmarks..."
+}
+effects {
+    gradient #false
+    fade #false
+    selection-glow #false
+    top-highlight #false
+}
+search {
+    mode "substring"
+    smart-case #false
+    fields "name"
+    history #false
+}
+wallpaper {
+    backend "command"
+    command "/usr/bin/true" "{}"
+}

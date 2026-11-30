@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! foto: a fast, image-aware Wayland launcher.
 
+mod bookmarks;
 mod catalog;
+mod desktop_menu;
+mod suggestions;
 mod cli;
 mod config;
 mod render;
@@ -26,6 +29,12 @@ fn main() {
     let started = Instant::now();
     let cli = Cli::parse();
     init_logging(&cli.log_level);
+    if cli.desktop {
+        std::process::exit(desktop_menu::run(&cli, started));
+    }
+    if cli.bookmarks {
+        std::process::exit(bookmarks::run(&cli, started));
+    }
 
     if matches!(cli.command, Some(Command::WallDaemon)) {
         if let Err(err) = wallpaper::daemon::run() {

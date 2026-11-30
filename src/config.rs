@@ -1007,6 +1007,10 @@ fn parse_keybinds(path: &Path, source: &str, node: &KdlNode) -> Result<Keybinds,
     Ok(keybinds)
 }
 
+pub fn parse_cli_chord(raw: &str) -> Result<KeyChord, String> {
+    parse_chord(Path::new("command-line"), raw, (0, raw.len()).into(), raw).map_err(|err| err.to_string())
+}
+
 fn parse_chord(
     path: &Path,
     source: &str,

@@ -17,6 +17,43 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     pub config: Option<PathBuf>,
 
+    /// Use the local on-demand desktop palette and compact launcher.
+    #[arg(long, conflicts_with_all = ["bookmarks", "config", "command"])]
+    pub desktop: bool,
+
+    /// Additional explicit selector action, CODE:Ctrl+Key (codes 10 through 19).
+    #[arg(long = "custom-key", value_parser = parse_custom_key)]
+    pub custom_keys: Vec<(i32, crate::config::KeyChord)>,
+
+    /// Toggle multiple rows with Space or Ctrl+Space; accept original rows in order.
+    #[arg(long, requires = "dmenu")]
+    pub multi_select: bool,
+
+    /// Disable all pointer actions, for sensitive menus.
+    #[arg(long)]
+    pub no_mouse: bool,
+
+    /// Place a desktop prompt near the top edge.
+    #[arg(long, conflicts_with = "bottom")]
+    pub top: bool,
+
+    /// Place the menu above the bottom edge.
+    #[arg(long)]
+    pub bottom: bool,
+
+    /// Live autocomplete for an explicitly chosen web search engine.
+    #[arg(long, requires_all = ["desktop", "prompt_only"], conflicts_with = "password",
+        value_parser = ["google", "youtube", "archwiki", "wikipedia", "duckduckgo"])]
+    pub suggest_engine: Option<String>,
+
+    /// Preserve input ordering in dmenu.
+    #[arg(long)]
+    pub no_sort: bool,
+
+    /// Browse local desktop bookmarks and print a URL (local integration).
+    #[arg(long, conflicts_with_all = ["dmenu", "dmenu0", "prompt_only", "command"])]
+    pub bookmarks: bool,
+
     /// Read entries from stdin and print the selection (fuzzel compatible).
     #[arg(long)]
     pub dmenu: bool,
@@ -218,6 +255,13 @@ pub enum WallpaperAction {
 
 #[derive(Debug, Clone)]
 pub struct Options {
+    pub suggest_engine: Option<String>,
+    pub custom_keys: Vec<(i32, crate::config::KeyChord)>,
+    pub multi_select: bool,
+    pub no_mouse: bool,
+    pub native_bookmarks: bool,
+    pub desktop: bool,
+    pub no_sort: bool,
     pub dmenu: bool,
     pub dmenu0: bool,
     pub index: bool,
@@ -247,6 +291,13 @@ pub struct Options {
 impl From<&Cli> for Options {
     fn from(cli: &Cli) -> Self {
         Self {
+            suggest_engine: cli.suggest_engine.clone(),
+            custom_keys: cli.custom_keys.clone(),
+            multi_select: cli.multi_select,
+            no_mouse: cli.no_mouse,
+            native_bookmarks: cli.bookmarks,
+            desktop: cli.desktop,
+            no_sort: cli.no_sort,
             dmenu: cli.dmenu || cli.dmenu0,
             dmenu0: cli.dmenu0,
             index: cli.index,
@@ -273,6 +324,17 @@ impl From<&Cli> for Options {
             wallpaper: false,
         }
     }
+}
+
+fn parse_custom_key(value: &str) -> Result<(i32, crate::config::KeyChord), String> {
+    let (code, chord) = value.split_once(':').ok_or("expected CODE:KEY")?;
+    let code = code.parse::<i32>().map_err(|_| "invalid action code")?;
+    if !(10..=19).contains(&code) { return Err("action code must be 10–19".into()); }
+    let chord = crate::config::parse_cli_chord(chord)?;
+    if !(chord.ctrl || chord.alt || chord.shift || chord.logo) {
+        return Err("custom actions require a modifier".into());
+    }
+    Ok((code, chord))
 }
 
 fn parse_nth(value: &str) -> Result<usize, String> {
@@ -335,14 +397,17 @@ pub fn split_dmenu_input(input: &str, nul: bool) -> Vec<String> {
 
 impl Options {
     pub fn dmenu_display<'a>(&self, line: &'a str) -> &'a str {
+        let line = if self.desktop && !self.dmenu0 { line.split_once('\0').map_or(line, |(label, _)| label) } else { line };
         nth_field(line, self.with_nth, self.nth_delimiter)
     }
 
     pub fn dmenu_match<'a>(&self, line: &'a str) -> &'a str {
+        let line = if self.desktop && !self.dmenu0 { line.split_once('\0').map_or(line, |(label, _)| label) } else { line };
         nth_field(line, self.match_nth, self.nth_delimiter)
     }
 
     pub fn dmenu_accept<'a>(&self, line: &'a str) -> &'a str {
+        let line = if self.desktop && !self.dmenu0 { line.split_once('\0').map_or(line, |(label, _)| label) } else { line };
         nth_field(line, self.accept_nth, self.nth_delimiter)
     }
 }
