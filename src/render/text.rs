@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Text shaping and rasterization with cosmic-text.
 use super::canvas::{Canvas, Rgba};
+use super::font_bundle::FontSources;
 use cosmic_text::{
     Attrs, Buffer, Color as CosmicColor, Family, FontSystem, Metrics, Shaping, SwashCache, Weight,
 };
@@ -19,6 +20,7 @@ struct Layout {
 }
 pub struct TextRenderer {
     font_system: FontSystem,
+    sources: FontSources,
     swash: SwashCache,
     families: Vec<String>,
     bold: bool,
@@ -27,8 +29,10 @@ pub struct TextRenderer {
 }
 impl TextRenderer {
     pub fn new(families: Vec<String>, bold: bool) -> Self {
+        let (font_system, sources) = FontSources::new(&families, bold);
         Self {
-            font_system: FontSystem::new(),
+            font_system,
+            sources,
             swash: SwashCache::new(),
             families,
             bold,
@@ -36,6 +40,13 @@ impl TextRenderer {
             measures: VecDeque::new(),
         }
     }
+    fn ensure_fonts(&mut self, text: &str) {
+        if self.sources.ensure(&mut self.font_system, text) {
+            self.layouts.clear();
+            self.measures.clear();
+        }
+    }
+
     fn attrs(&self) -> Attrs<'_> {
         let family = self
             .families
@@ -49,9 +60,10 @@ impl TextRenderer {
         })
     }
     pub fn measure(&mut self, text: &str, size: f32) -> f32 {
-        if text.is_empty() {
+        if text.is_empty() || !self.sources.usable() {
             return 0.0;
         }
+        self.ensure_fonts(text);
         let key = size.to_bits();
         if let Some(index) = self
             .measures
@@ -109,9 +121,10 @@ impl TextRenderer {
         color: Rgba,
         max_width: f32,
     ) -> f32 {
-        if text.is_empty() || max_width <= 0.0 {
+        if text.is_empty() || max_width <= 0.0 || !self.sources.usable() {
             return 0.0;
         }
+        self.ensure_fonts(text);
         let size_key = size.to_bits();
         let width_key = max_width.to_bits();
         let cacheable = text.len() <= MAX_CACHE_TEXT && size <= 64.0 && max_width <= 2048.0;
