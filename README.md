@@ -380,3 +380,22 @@ This is a vibe-coded project: it was built iteratively with heavy AI assistance,
 reviewed feature by feature on a live Wayland session. It is intended as a
 practical daily driver, not as audited or production-grade software. Review the
 code and back up your configuration before relying on it in critical setups.
+
+## Known limits (Stage 1.1)
+
+Operator-accepted memory deviation, 2026-12-01: the standalone web selector
+measured 9.279 MiB median idle PSS, 0.029 MiB above the 9.25 MiB release
+ceiling (original stretch target 9.05 MiB); observed range 9.158–9.329 MiB,
+relative increase +0.133 MiB within the +0.15 MiB budget. The additional
+clean session measured 9.166 MiB. The mock-network standalone suite also
+exceeded the absolute idle ceiling (scenario medians 9.594–9.647 MiB);
+this is retained as evidence, not relabeled as an absolute pass.
+Normal production wrapper launch measured 7.918 MiB idle median and
+8.332 MiB maximum active selector PSS, a 3.239 MiB (28.0%) reduction.
+Complete wrapper process-tree active peak (including curl) fell from
+22.504 to 19.438 MiB. These are measurements on the tested workstation,
+not universal memory guarantees. The isolated ureq keep-alive prototype
+was rejected for idle-memory regression; the on-demand curl executable
+remains the production transport. The operator accepted release with the
+standalone idle-memory deviation; no code or dependency changes accompany
+this note.
