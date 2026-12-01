@@ -14,10 +14,16 @@ pub struct IconResolver {
     roots: Vec<PathBuf>,
     paths: HashMap<u32, HashMap<String, Option<Rc<Path>>>>,
     cache: IconCache,
+    context_dirs: HashMap<PathBuf, bool>,
 }
 
 impl IconResolver {
+    #[cfg(test)]
     pub fn new(theme: &str) -> Self {
+        Self::with_limits(theme, CACHE_BYTES, CACHE_ENTRIES)
+    }
+
+    pub fn with_limits(theme: &str, max_bytes: usize, max_entries: usize) -> Self {
         let mut roots = Vec::new();
         for data in xdg::data_dirs() {
             roots.push(data.join("icons"));
@@ -27,7 +33,12 @@ impl IconResolver {
             theme: theme.to_string(),
             roots,
             paths: HashMap::new(),
-            cache: IconCache::default(),
+            cache: IconCache {
+                max_bytes,
+                max_entries,
+                ..IconCache::default()
+            },
+            context_dirs: HashMap::new(),
         }
     }
 
@@ -35,15 +46,18 @@ impl IconResolver {
         if let Some(cached) = self.paths.get(&size).and_then(|paths| paths.get(name)) {
             return cached.clone();
         }
-        let resolved = self.resolve(name, size).map(|path| {
-            // Preserve the original format choice for symlinks whose suffix
-            // differs from their target (render_icon dispatches by suffix).
-            let canonical = path
-                .canonicalize()
-                .ok()
-                .filter(|target| target.extension() == path.extension());
-            Rc::<Path>::from(canonical.unwrap_or(path))
-        });
+        let resolved = self
+            .resolve(name, size)
+            .or_else(|| self.resolve_context(name, size))
+            .map(|path| {
+                // Preserve the original format choice for symlinks whose suffix
+                // differs from their target (render_icon dispatches by suffix).
+                let canonical = path
+                    .canonicalize()
+                    .ok()
+                    .filter(|target| target.extension() == path.extension());
+                Rc::<Path>::from(canonical.unwrap_or(path))
+            });
         self.paths
             .entry(size)
             .or_default()
@@ -127,6 +141,84 @@ impl IconResolver {
         None
     }
 
+    // Preserve the application-icon fast path. Only misses visit other
+    // standard icon contexts, and directory existence is memoized per session.
+    fn resolve_context(&mut self, name: &str, size: u32) -> Option<PathBuf> {
+        if name.is_empty() || name.starts_with('/') {
+            return None;
+        }
+        let file = name.rsplit('/').next().unwrap_or(name);
+        let stem = file
+            .strip_suffix(".png")
+            .or_else(|| file.strip_suffix(".svg"))
+            .unwrap_or(file);
+        let mut sizes = [size, 16, 22, 24, 32, 36, 48, 64, 96, 128, 256, 512];
+        sizes.sort_unstable_by_key(|&n| (n < size, n.abs_diff(size)));
+        let contexts = [
+            "devices",
+            "categories",
+            "actions",
+            "places",
+            "status",
+            "mimetypes",
+            "emblems",
+            "legacy",
+        ];
+        for theme in [self.theme.as_str(), "hicolor"] {
+            for root in &self.roots {
+                let theme_root = root.join(theme);
+                if !*self
+                    .context_dirs
+                    .entry(theme_root.clone())
+                    .or_insert_with(|| theme_root.is_dir())
+                {
+                    continue;
+                }
+                let mut previous = None;
+                for n in sizes {
+                    if previous == Some(n) {
+                        continue;
+                    }
+                    previous = Some(n);
+                    let dir = theme_root.join(format!("{n}x{n}"));
+                    for context in contexts {
+                        let path = dir.join(context);
+                        if !*self
+                            .context_dirs
+                            .entry(path.clone())
+                            .or_insert_with(|| path.is_dir())
+                        {
+                            continue;
+                        }
+                        for extension in ["png", "svg"] {
+                            let icon = path.join(format!("{stem}.{extension}"));
+                            if icon.is_file() {
+                                return Some(icon);
+                            }
+                        }
+                    }
+                }
+                for context in contexts {
+                    let path = theme_root.join("scalable").join(context);
+                    if !*self
+                        .context_dirs
+                        .entry(path.clone())
+                        .or_insert_with(|| path.is_dir())
+                    {
+                        continue;
+                    }
+                    for extension in ["svg", "png"] {
+                        let icon = path.join(format!("{stem}.{extension}"));
+                        if icon.is_file() {
+                            return Some(icon);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub fn load(&mut self, name: &str, size: u32) -> Option<Rc<Pixmap>> {
         let path = self.lookup(name, size)?;
         self.cache
@@ -152,12 +244,23 @@ impl CachedIcon {
 /// Per-invocation LRU. Pixmap owns the final, exact-size premultiplied RGBA
 /// raster; retaining it avoids copying to a second boxed pixel allocation.
 /// Negative decode results share the same canonical path key.
-#[derive(Default)]
 struct IconCache {
+    max_bytes: usize,
+    max_entries: usize,
     entries: VecDeque<CachedIcon>,
     current_bytes: usize,
 }
 
+impl Default for IconCache {
+    fn default() -> Self {
+        Self {
+            max_bytes: CACHE_BYTES,
+            max_entries: CACHE_ENTRIES,
+            entries: VecDeque::new(),
+            current_bytes: 0,
+        }
+    }
+}
 impl IconCache {
     fn load(
         &mut self,
@@ -183,10 +286,11 @@ impl IconCache {
         };
         let bytes = entry.bytes();
         // An oversized preview must not evict any of the row icons.
-        if bytes > CACHE_BYTES {
+        if self.max_entries == 0 || self.max_bytes == 0 || bytes > self.max_bytes {
             return pixels;
         }
-        while self.current_bytes + bytes > CACHE_BYTES || self.entries.len() >= CACHE_ENTRIES {
+        while self.current_bytes + bytes > self.max_bytes || self.entries.len() >= self.max_entries
+        {
             let Some(old) = self.entries.pop_front() else {
                 break;
             };
@@ -361,6 +465,7 @@ mod tests {
             roots: vec![root.path().to_owned()],
             paths: HashMap::new(),
             cache: IconCache::default(),
+            context_dirs: HashMap::new(),
         };
         assert!(
             resolver
@@ -374,6 +479,30 @@ mod tests {
                 .expect("preview")
                 .ends_with("256x256/apps/demo.png")
         );
+    }
+
+    #[test]
+    fn device_icons_resolve_at_row_and_preview_sizes() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let dir = root.path().join("TestTheme/48x48/devices");
+        std::fs::create_dir_all(&dir).expect("fixture dir");
+        std::fs::write(dir.join("audio-speakers.svg"), br#"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48"><rect width="48" height="48" fill="red"/></svg>"#).expect("fixture");
+        let mut resolver = IconResolver {
+            theme: "TestTheme".into(),
+            roots: vec![root.path().to_owned()],
+            paths: HashMap::new(),
+            cache: IconCache::default(),
+            context_dirs: HashMap::new(),
+        };
+        for size in [18, 136] {
+            let icon = resolver.load("audio-speakers", size).expect("device icon");
+            assert_eq!((icon.width(), icon.height()), (size, size));
+            assert!(icon.data().as_chunks::<4>().0.iter().any(|p| p[3] != 0));
+        }
+        assert!(resolver.load("absent", 18).is_none());
+        let count = resolver.context_dirs.len();
+        assert!(resolver.load("absent", 18).is_none());
+        assert_eq!(resolver.context_dirs.len(), count);
     }
 
     #[test]
@@ -415,6 +544,7 @@ mod tests {
             roots: vec![root.path().join("icons")],
             paths: HashMap::new(),
             cache: IconCache::default(),
+            context_dirs: HashMap::new(),
         };
         let path = resolver.lookup("demo", 48).unwrap();
         assert!(path.ends_with("48x48/apps/demo.png"));

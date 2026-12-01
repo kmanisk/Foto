@@ -222,9 +222,158 @@ fn match_field(
 ) -> Option<(i32, Vec<(usize, usize)>)> {
     match mode {
         MatchMode::Fzf => fuzzy_match(haystack, needle, smart_case),
+        MatchMode::Smart => smart_name_match(haystack, needle, smart_case),
         MatchMode::Substring => substring_match(haystack, needle, smart_case),
         MatchMode::Exact => exact_match(haystack, needle, smart_case),
     }
+}
+
+// One ASCII insertion, deletion, substitution or adjacent transposition.
+// Called only for sufficiently long name tokens, not metadata or menus.
+fn one_edit(a: &[u8], b: &[u8], sensitive: bool) -> bool {
+    if a.len().abs_diff(b.len()) > 1 {
+        return false;
+    }
+    let eq = |x: u8, y: u8| {
+        if sensitive {
+            x == y
+        } else {
+            x.eq_ignore_ascii_case(&y)
+        }
+    };
+    let i = a
+        .iter()
+        .zip(b)
+        .position(|(&x, &y)| !eq(x, y))
+        .unwrap_or(a.len().min(b.len()));
+    let equal = |x: &[u8], y: &[u8]| x.len() == y.len() && x.iter().zip(y).all(|(&x, &y)| eq(x, y));
+    if a.len() == b.len() {
+        i == a.len()
+            || equal(&a[i + 1..], &b[i + 1..])
+            || (i + 1 < a.len()
+                && eq(a[i], b[i + 1])
+                && eq(a[i + 1], b[i])
+                && equal(&a[i + 2..], &b[i + 2..]))
+    } else if a.len() > b.len() {
+        equal(&a[i + 1..], &b[i..])
+    } else {
+        equal(&a[i..], &b[i + 1..])
+    }
+}
+
+fn literal_name_match(
+    name: &str,
+    token: &str,
+    smart_case: bool,
+) -> Option<(i32, Vec<(usize, usize)>)> {
+    let (score, (start, end)) = substring_span(name, token, smart_case)?;
+    let bonus = if start == 0 && end == name.len() {
+        300
+    } else if start == 0 {
+        200
+    } else if name[..start]
+        .chars()
+        .next_back()
+        .is_some_and(|c| !c.is_alphanumeric())
+    {
+        100
+    } else {
+        0
+    };
+    Some((score + bonus, vec![(start, end)]))
+}
+
+fn smart_name_match(
+    name: &str,
+    token: &str,
+    smart_case: bool,
+) -> Option<(i32, Vec<(usize, usize)>)> {
+    if let Some(hit) = literal_name_match(name, token, smart_case) {
+        return Some(hit);
+    }
+    let len = token.chars().count();
+    if !(3..=64).contains(&len) {
+        return None;
+    }
+    let sensitive = case_sensitive(token, smart_case);
+    // Cheap allocation-free subsequence check before the existing scorer.
+    let mut chars = name.chars();
+    if token
+        .chars()
+        .all(|b| chars.any(|a| eq_char(a, b, sensitive)))
+        && let Some((score, ranges)) = fuzzy_match(name, token, smart_case)
+        && let (Some(first), Some(last)) = (ranges.first(), ranges.last())
+        && name[first.0..last.1].chars().count() <= len + (len / 2).max(4)
+    {
+        return Some((score.min(65), ranges));
+    }
+    if len < 4 || !token.is_ascii() {
+        return None;
+    }
+    for word in name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+    {
+        if word.is_ascii() && one_edit(word.as_bytes(), token.as_bytes(), sensitive) {
+            // Do not highlight a wrong character as an exact match.
+            return Some((40, Vec::new()));
+        }
+    }
+    None
+}
+
+fn score_name(query: &Query, name: &str, fuzzy: bool) -> Option<Hit> {
+    let mut hit = Hit {
+        index: 0,
+        score: 0,
+        ranges: Vec::new(),
+    };
+    for token in &query.tokens {
+        let (score, ranges) = if fuzzy {
+            smart_name_match(name, token, query.smart_case)
+        } else {
+            literal_name_match(name, token, query.smart_case)
+        }?;
+        hit.score += score;
+        hit.ranges.extend(ranges);
+    }
+    hit.ranges.sort_unstable();
+    // Overlapping query tokens must not produce overlapping render spans.
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in hit.ranges {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    hit.ranges = merged;
+    Some(hit)
+}
+
+fn rank_smart_apps(apps: &[AppEntry], query: &Query, usage: &Usage) -> Vec<Hit> {
+    for fuzzy in [false, true] {
+        let mut hits: Vec<_> = apps
+            .iter()
+            .enumerate()
+            .filter_map(|(index, app)| {
+                let mut hit = score_name(query, &app.name, fuzzy)?;
+                hit.index = index;
+                // Usage can break close ties, not override a stronger name tier.
+                hit.score += (usage.boost(&app.id) as i32).min(20);
+                Some(hit)
+            })
+            .collect();
+        if !hits.is_empty() {
+            sort_hits(apps, &mut hits);
+            return hits;
+        }
+    }
+    let mut fallback = query.clone();
+    fallback.mode = MatchMode::Substring;
+    rank_apps(apps, &fallback, usage)
 }
 
 /// Score one application entry against the query. Ranges refer to the title.
@@ -361,6 +510,9 @@ pub fn rerank_apps(apps: &[AppEntry], query: &Query, usage: &Usage, hits: &mut V
 }
 
 pub fn rank_apps(apps: &[AppEntry], query: &Query, usage: &Usage) -> Vec<Hit> {
+    if query.mode == MatchMode::Smart && !query.is_empty() {
+        return rank_smart_apps(apps, query, usage);
+    }
     let mut hits: Vec<Hit> = apps
         .iter()
         .enumerate()
@@ -533,6 +685,61 @@ mod tests {
         usage.record("a");
         assert!(usage.boost("a") > usage.boost("b"));
         assert!(usage.boost("a") > 0.0);
+    }
+
+    #[test]
+    fn smart_search_prefers_titles_and_recovers_typos() {
+        let apps = vec![
+            app("Looking Glass Client", ""),
+            app("GTK Settings", "Adjust Look and Feel"),
+            app("ArtCraft Launcher", "App Launcher"),
+            app("Firefox", "Web Browser"),
+        ];
+        let config = SearchConfig {
+            mode: MatchMode::Smart,
+            smart_case: false,
+            ..config()
+        };
+        for (input, expected) in [
+            ("look", 0),
+            ("arcraft", 2),
+            ("arcraft launcher", 2),
+            ("artcrfat", 2),
+            ("artcrft", 2),
+            ("artcraft", 2),
+            ("ffx", 3),
+            ("web browser", 3),
+        ] {
+            let hits = rank_apps(&apps, &Query::new(input, &config), &Usage::default());
+            assert_eq!(
+                hits.iter().map(|h| h.index).collect::<Vec<_>>(),
+                [expected],
+                "{input}"
+            );
+        }
+        assert!(rank_apps(&apps, &Query::new("zzzzzzz", &config), &Usage::default()).is_empty());
+        assert!(!can_narrow("ar", "arc", MatchMode::Smart));
+    }
+
+    #[test]
+    fn smart_literal_prefix_beats_frecency_and_merges_highlights() {
+        let apps = vec![app("ArtCraft Launcher", ""), app("Other ArtCraft", "")];
+        let mut usage = Usage::default();
+        usage.apps.insert(
+            apps[1].id.clone(),
+            UsageEntry {
+                count: 100,
+                last: now_secs(),
+            },
+        );
+        let config = SearchConfig {
+            mode: MatchMode::Smart,
+            smart_case: false,
+            ..config()
+        };
+        let hits = rank_apps(&apps, &Query::new("art artcraft", &config), &usage);
+        assert_eq!(hits[0].index, 0);
+        assert_eq!(hits[0].ranges, [(0, 8)]);
     }
 
     #[test]

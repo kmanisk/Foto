@@ -110,6 +110,17 @@ fn execute(cli: &Cli, started: Instant) -> Result<i32> {
         }
     }
     let mut options = Options::from(cli);
+    if !options.custom_keys.is_empty() && !options.dmenu && options.prompt_only.is_none() {
+        bail!("custom keys require a selector");
+    }
+    if options.multi_select && !options.only_match {
+        bail!("multi-select requires --only-match");
+    }
+    let app_mode = !options.dmenu && options.prompt_only.is_none();
+    if app_mode {
+        config.search.mode = crate::config::MatchMode::Smart;
+    }
+    config = config.native_overrides(&crate::config::config_path(cli.config.as_deref()));
     if cli.top {
         config.window.position = crate::config::Position::Top;
         config.window.margin_y = 32;
@@ -118,13 +129,25 @@ fn execute(cli: &Cli, started: Instant) -> Result<i32> {
         config.window.position = crate::config::Position::Bottom;
         config.window.margin_y = 5;
     }
-    if !options.custom_keys.is_empty() && !options.dmenu && options.prompt_only.is_none() {
-        bail!("custom keys require a selector");
+    if let Some(theme) = &cli.theme {
+        if let Some(t) = crate::config::Theme::builtin(theme) {
+            config.theme_name = theme.clone();
+            config.colors = t.colors;
+        } else if let Some(colors) = crate::config::custom_theme_colors(
+            &crate::config::config_path(cli.config.as_deref()),
+            theme,
+        )
+        .map_err(|e| anyhow!("{e}"))?
+        {
+            config.theme_name = theme.clone();
+            config.colors = colors;
+        } else {
+            bail!("unknown theme {theme}");
+        }
     }
-    if options.multi_select && !options.only_match {
-        bail!("multi-select requires --only-match");
+    if let Some(theme) = &cli.icon_theme {
+        config.icon_theme = theme.clone();
     }
-    let app_mode = !options.dmenu && options.prompt_only.is_none();
     config.namespace = if app_mode {
         "foto-desktop-apps"
     } else {
@@ -133,7 +156,7 @@ fn execute(cli: &Cli, started: Instant) -> Result<i32> {
     .into();
     if !app_mode {
         // Reserve the suggestion viewport once: never resize per keystroke/result.
-        config.window.auto_height = options.suggest_engine.is_none();
+        config.window.auto_height = options.suggest_engine.is_none() || options.web_engine_picker;
         config.window.height = if options.suggest_engine.is_some() {
             (config.window.row_height * options.lines.unwrap_or(6) as f32 + 72.0).ceil() as u32
         } else {

@@ -18,7 +18,7 @@ pub struct Cli {
     pub config: Option<PathBuf>,
 
     /// Use the local on-demand desktop palette and compact launcher.
-    #[arg(long, conflicts_with_all = ["bookmarks", "config", "command"])]
+    #[arg(long, conflicts_with_all = ["bookmarks", "command"])]
     pub desktop: bool,
 
     /// Native web search engine selector; prints the chosen URL.
@@ -46,9 +46,12 @@ pub struct Cli {
     pub bottom: bool,
 
     /// Live autocomplete for an explicitly chosen web search engine.
-    #[arg(long, requires_all = ["desktop", "prompt_only"], conflicts_with = "password",
-        value_parser = ["google", "youtube", "archwiki", "wikipedia", "duckduckgo", "amazon-in", "amazon-us"])]
+    #[arg(long, requires_all = ["desktop", "prompt_only"], conflicts_with = "password")]
     pub suggest_engine: Option<String>,
+
+    /// Internal combined engine list and default Google search prompt.
+    #[arg(long, hide = true, requires = "suggest_engine", conflicts_with_all = ["search", "password"])]
+    pub web_engine_picker: bool,
 
     /// Preserve input ordering in dmenu.
     #[arg(long)]
@@ -125,6 +128,14 @@ pub struct Cli {
     /// Do not render application icons.
     #[arg(long = "no-icons")]
     pub no_icons: bool,
+
+    /// Hide the list selection counter.
+    #[arg(long, conflicts_with = "show_selection_counter")]
+    pub hide_selection_counter: bool,
+
+    /// Show the list selection counter even if disabled by config.
+    #[arg(long)]
+    pub show_selection_counter: bool,
 
     /// Icon theme name to use.
     #[arg(long = "icon-theme", value_name = "NAME")]
@@ -260,6 +271,7 @@ pub enum WallpaperAction {
 #[derive(Debug, Clone)]
 pub struct Options {
     pub suggest_engine: Option<String>,
+    pub web_engine_picker: bool,
     pub custom_keys: Vec<(i32, crate::config::KeyChord)>,
     pub multi_select: bool,
     pub no_mouse: bool,
@@ -282,6 +294,7 @@ pub struct Options {
     pub height: Option<u32>,
     pub output: Option<String>,
     pub no_icons: bool,
+    pub selection_counter: Option<bool>,
     pub select: Option<String>,
     pub select_index: Option<usize>,
     pub password: Option<char>,
@@ -296,6 +309,7 @@ impl From<&Cli> for Options {
     fn from(cli: &Cli) -> Self {
         Self {
             suggest_engine: cli.suggest_engine.clone(),
+            web_engine_picker: cli.web_engine_picker,
             custom_keys: cli.custom_keys.clone(),
             multi_select: cli.multi_select,
             no_mouse: cli.no_mouse,
@@ -318,6 +332,13 @@ impl From<&Cli> for Options {
             height: cli.height,
             output: cli.output.clone(),
             no_icons: cli.no_icons,
+            selection_counter: if cli.hide_selection_counter {
+                Some(false)
+            } else if cli.show_selection_counter {
+                Some(true)
+            } else {
+                None
+            },
             select: cli.select.clone(),
             select_index: cli.select_index,
             password: cli.password.as_ref().and_then(|mask| mask.chars().next()),
@@ -333,7 +354,9 @@ impl From<&Cli> for Options {
 fn parse_custom_key(value: &str) -> Result<(i32, crate::config::KeyChord), String> {
     let (code, chord) = value.split_once(':').ok_or("expected CODE:KEY")?;
     let code = code.parse::<i32>().map_err(|_| "invalid action code")?;
-    if !(10..=19).contains(&code) { return Err("action code must be 10–19".into()); }
+    if !(10..=19).contains(&code) {
+        return Err("action code must be 10–19".into());
+    }
     let chord = crate::config::parse_cli_chord(chord)?;
     if !(chord.ctrl || chord.alt || chord.shift || chord.logo) {
         return Err("custom actions require a modifier".into());
@@ -401,17 +424,29 @@ pub fn split_dmenu_input(input: &str, nul: bool) -> Vec<String> {
 
 impl Options {
     pub fn dmenu_display<'a>(&self, line: &'a str) -> &'a str {
-        let line = if self.desktop && !self.dmenu0 { line.split_once('\0').map_or(line, |(label, _)| label) } else { line };
+        let line = if self.desktop && !self.dmenu0 {
+            line.split_once('\0').map_or(line, |(label, _)| label)
+        } else {
+            line
+        };
         nth_field(line, self.with_nth, self.nth_delimiter)
     }
 
     pub fn dmenu_match<'a>(&self, line: &'a str) -> &'a str {
-        let line = if self.desktop && !self.dmenu0 { line.split_once('\0').map_or(line, |(label, _)| label) } else { line };
+        let line = if self.desktop && !self.dmenu0 {
+            line.split_once('\0').map_or(line, |(label, _)| label)
+        } else {
+            line
+        };
         nth_field(line, self.match_nth, self.nth_delimiter)
     }
 
     pub fn dmenu_accept<'a>(&self, line: &'a str) -> &'a str {
-        let line = if self.desktop && !self.dmenu0 { line.split_once('\0').map_or(line, |(label, _)| label) } else { line };
+        let line = if self.desktop && !self.dmenu0 {
+            line.split_once('\0').map_or(line, |(label, _)| label)
+        } else {
+            line
+        };
         nth_field(line, self.accept_nth, self.nth_delimiter)
     }
 }

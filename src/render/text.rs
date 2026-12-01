@@ -28,8 +28,8 @@ pub struct TextRenderer {
     measures: VecDeque<(String, u32, f32)>,
 }
 impl TextRenderer {
-    pub fn new(families: Vec<String>, bold: bool) -> Self {
-        let (font_system, sources) = FontSources::new(&families, bold);
+    pub fn new(families: Vec<String>, bold: bool, file: Option<&std::path::Path>) -> Self {
+        let (font_system, sources) = FontSources::new(&families, bold, file);
         Self {
             font_system,
             sources,
@@ -187,7 +187,7 @@ mod cache_tests {
 
     #[test]
     fn cached_unicode_layout_matches_uncached_pixels_and_tint() {
-        let mut renderer = TextRenderer::new(vec!["Iosevka Nerd Font Mono".into()], false);
+        let mut renderer = TextRenderer::new(vec!["Iosevka Nerd Font Mono".into()], false, None);
         for text in [
             "office ffi",
             "é cafe",

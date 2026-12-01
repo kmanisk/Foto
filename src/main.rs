@@ -3,13 +3,13 @@
 
 mod bookmarks;
 mod catalog;
-mod desktop_menu;
-mod suggestions;
 mod cli;
 mod config;
+mod desktop_menu;
 mod render;
 mod search;
 mod state;
+mod suggestions;
 mod ui;
 mod wallpaper;
 mod web_search;
@@ -31,7 +31,7 @@ fn main() {
     let cli = Cli::parse();
     init_logging(&cli.log_level);
     if cli.web_search {
-        std::process::exit(web_search::run(!cli.top));
+        std::process::exit(web_search::run(&cli));
     }
     if cli.desktop {
         std::process::exit(desktop_menu::run(&cli, started));

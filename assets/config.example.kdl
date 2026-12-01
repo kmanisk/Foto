@@ -42,7 +42,9 @@ window {
     icon-background #true     // rounded tile behind app icons
     close-on-focus-loss #true // close when the keyboard focus leaves
     hide-before-typing #false // show only the prompt until you type
-    animations #true          // master switch for the fade animations
+    animations #true          // master switch for animations
+    animation-duration-ms 90  // selection transition, clamped to 0..500
+    show-selection-counter #true // show current / total; false skips partial header redraw
     prompt "> "               // prompt shown before the query
     placeholder "Type to search — Tab: wallpapers" // hint when the query is empty
 }
@@ -153,4 +155,41 @@ wallpaper {
     // Alternative: a shell command. The path is available as $FOTO_WALLPAPER
     // and the output name as $FOTO_OUTPUT; do not interpolate the path.
     // shell-command "wally --replace -m fill -i \"$FOTO_WALLPAPER\""
+}
+
+
+// Native launchers merge explicitly supplied options over their generated profile.
+// Copy only the blocks/options you intend to override in native desktop mode.
+// The 14 built-in engines remain available; custom entries must have unique keys
+// and prefixes. HTTPS URLs contain exactly one {query} substitution.
+suggestions {
+    enabled #true
+    debounce-mode "adaptive" // adaptive or fixed
+    fixed-debounce-ms 150    // 85..250; also initial/slow cadence default
+    adaptive-fast-ms 85      // fast typing burst
+    adaptive-normal-ms 110
+    adaptive-slow-ms 130
+    adaptive-congestion-ms 225
+    cache-enabled #true
+    cache-max-entries 32     // 1..32
+    cache-max-bytes 32768     // 1..32768 payload bytes
+    prefix-filter-enabled #true
+    max-concurrent-requests 2 // 1..2
+}
+search-engines {
+    default-engine "google"
+    // position "top" // top/bottom/center; omitted preserves shortcut positioning
+    // engine "rustdocs" {
+    //     prefix "rs"
+    //     name "Rust Docs"
+    //     search-url "https://docs.rs/releases/search?query={query}"
+    //     // suggest-url "https://example.org/suggest?q={query}" // OpenSearch JSON
+    // }
+}
+performance {
+    // font-file "~/.config/foto/font-file" // manifest or absolute .ttf/.otf/.ttc
+    icon-cache-max-bytes 2097152 // 0..2097152
+    icon-cache-max-entries 128   // 0..128
+    incremental-search #true
+    // smart-case #false // omitted inherits profile's search.smart-case
 }

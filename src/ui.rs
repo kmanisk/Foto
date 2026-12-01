@@ -126,11 +126,14 @@ enum Action {
 }
 
 pub fn run(
-    config: Config,
+    mut config: Config,
     options: Options,
     dmenu_items: Option<Vec<String>>,
     started: Instant,
 ) -> anyhow::Result<i32> {
+    if let Some(show) = options.selection_counter {
+        config.window.show_selection_counter = show;
+    }
     let conn = Connection::connect_to_env()
         .map_err(|err| anyhow::anyhow!("cannot connect to Wayland: {err}"))?;
     let (globals, queue) = registry_queue_init(&conn)?;
@@ -200,6 +203,11 @@ pub fn run(
         .as_ref()
         .map(|items| items.len())
         .unwrap_or(apps.len());
+    let item_count = if options.web_engine_picker {
+        crate::web_search::engine_count(&config.search_engines)
+    } else {
+        item_count
+    };
     let (width, height) = size_for(&config, &options, mode, item_count, images.len());
 
     let fractional_manager = globals
@@ -243,7 +251,7 @@ pub fn run(
     let signal = event_loop.get_signal();
     let (thumb_tx, thumb_channel) = calloop::channel::channel::<Rendered>();
     let (paste_tx, paste_channel) = calloop::channel::channel::<String>();
-    let (suggest_tx, suggest_rx) = calloop::channel::channel::<(String, Vec<String>)>();
+    let (suggest_tx, suggest_rx) = calloop::channel::channel::<crate::suggestions::Response>();
     let data_device_manager = DataDeviceManagerState::bind(&globals, &qh).ok();
 
     let prompt_only = options.prompt_only.is_some();
@@ -268,8 +276,20 @@ pub fn run(
     } else {
         None
     };
-    let text = TextRenderer::new(config.font_families.clone(), config.use_bold);
-    let icons = IconResolver::new(&config.icon_theme);
+    let text = TextRenderer::new(
+        config.font_families.clone(),
+        config.use_bold,
+        config.performance.font_file.as_deref(),
+    );
+    let icons = IconResolver::with_limits(
+        &config.icon_theme,
+        config.performance.icon_cache_bytes,
+        config.performance.icon_cache_entries,
+    );
+    let mut suggestion_settings = config.suggestions;
+    suggestion_settings.enabled &= options.suggest_engine.as_deref().is_some_and(|engine| {
+        crate::web_search::supports_suggestions(&config.search_engines, engine)
+    });
     if bench {
         eprintln!(
             "  text+icons: {:.1} ms",
@@ -291,7 +311,7 @@ pub fn run(
         mode,
         dmenu: dmenu_items,
         prompt_only,
-        suggest_state: crate::suggestions::State::default(),
+        suggest_state: crate::suggestions::State::configured(suggestion_settings),
         suggest_tx,
         apps,
         images,
@@ -427,26 +447,15 @@ pub fn run(
     if ui.options.suggest_engine.is_some() {
         loop_handle
             .insert_source(suggest_rx, |event, _, ui: &mut Ui| {
-                if let ChannelEvent::Msg((query, rows)) = event {
-                    ui.suggest_state.in_flight = ui.suggest_state.in_flight.saturating_sub(1);
-                    ui.suggest_state.pending.remove(&query);
-                    if !rows.is_empty() {
-                        ui.suggest_state.cache.retain(|(q, _)| q != &query);
-                        ui.suggest_state
-                            .cache
-                            .push_back((query.clone(), rows.clone()));
-                        if ui.suggest_state.cache.len() > 24 {
-                            ui.suggest_state.cache.pop_front();
-                        }
-                    }
-                    if query == ui.query && !ui.closing && ui.exit.is_none() {
+                if let ChannelEvent::Msg(response) = event {
+                    let current = ui.suggest_state.complete(response);
+                    if current && !ui.closing && ui.exit.is_none() {
                         // Retain any explicitly highlighted suggestion if it still exists.
                         let selected = if ui.selection > 0 {
                             ui.dmenu.as_ref().and_then(|r| r.get(ui.selection)).cloned()
                         } else {
                             None
                         };
-                        ui.suggest_state.rows = rows;
                         ui.install_suggestions();
                         if let Some(value) = selected
                             && let Some(index) = ui
@@ -459,9 +468,7 @@ pub fn run(
                         }
                         ui.redraw();
                     }
-                    if query != ui.query {
-                        ui.schedule_suggestions();
-                    }
+                    ui.schedule_suggestions();
                 }
             })
             .map_err(|err| anyhow::anyhow!("cannot insert suggestions channel: {err}"))?;
@@ -583,23 +590,27 @@ impl Ui {
         let Some(pane) = g.preview else {
             return;
         };
-        let Some(icon) = self
+        let Some(app) = self
             .hits
             .get(self.selection)
             .and_then(|hit| self.apps.get(hit.index))
-            .and_then(|app| app.icon.as_deref())
         else {
             return;
         };
         let size = (pane.w.min(pane.h).min(144.0 * scale) - 8.0 * scale).max(1.0) as u32;
-        if let Some(pixmap) = self.icons.load(icon, size) {
-            canvas.blit(
-                &pixmap,
-                (pane.x + (pane.w - size as f32) / 2.0) as i32,
-                (pane.y + (pane.h - size as f32) / 2.0) as i32,
-            );
+        let x = pane.x + (pane.w - size as f32) / 2.0;
+        let y = pane.y + (pane.h - size as f32) / 2.0;
+        if let Some(pixmap) = app
+            .icon
+            .as_deref()
+            .and_then(|icon| self.icons.load(icon, size))
+        {
+            canvas.blit(&pixmap, x as i32, y as i32);
+        } else {
+            draw_monogram(&mut self.text, canvas, x, y, size as f32, &app.name, scale);
         }
     }
+
     fn theme_picker(&self) -> bool {
         self.config.namespace == "foto-theme-picker" && self.dmenu.is_some()
     }
@@ -767,9 +778,15 @@ impl Ui {
         }
     }
 
+    fn engine_list_visible(&self) -> bool {
+        self.options.web_engine_picker && self.query.trim().is_empty()
+    }
+
     fn install_suggestions(&mut self) {
         let mut rows = Vec::new();
-        if !self.query.trim().is_empty() {
+        if self.engine_list_visible() {
+            rows = crate::web_search::engine_labels(&self.config.search_engines);
+        } else if !self.query.trim().is_empty() {
             rows.push(self.query.clone());
             rows.extend(
                 self.suggest_state
@@ -795,9 +812,7 @@ impl Ui {
 
     fn schedule_suggestions(&mut self) {
         if self.suggest_state.timer
-            || self.suggest_state.in_flight >= 2
-            || self.suggest_state.pending.contains(&self.query)
-            || !crate::suggestions::eligible(&self.query)
+            || !self.suggest_state.can_request()
             || self.closing
             || self.exit.is_some()
         {
@@ -806,69 +821,70 @@ impl Ui {
         let Some(engine) = self.options.suggest_engine.clone() else {
             return;
         };
+        let delay = self
+            .suggest_state
+            .debounce
+            .delay(self.suggest_state.in_flight);
         self.suggest_state.timer = true;
         let handle = self.loop_handle.clone();
-        let _ = handle.insert_source(
-            Timer::from_duration(Duration::from_millis(150)),
-            move |_, _, ui: &mut Ui| {
-                let remaining =
-                    Duration::from_millis(150).saturating_sub(ui.suggest_state.changed.elapsed());
-                if !remaining.is_zero() {
-                    return TimeoutAction::ToDuration(remaining);
-                }
-                ui.suggest_state.timer = false;
-                if !ui.closing
-                    && ui.exit.is_none()
-                    && ui.suggest_state.in_flight < 2
-                    && !ui.suggest_state.pending.contains(&ui.query)
-                    && crate::suggestions::eligible(&ui.query)
-                {
-                    ui.suggest_state.in_flight += 1;
-                    let query = ui.query.clone();
-                    ui.suggest_state.pending.insert(query.clone());
-                    ui.redraw();
-                    let tx = ui.suggest_tx.clone();
-                    let engine = engine.clone();
-                    std::thread::spawn(move || {
-                        let rows = crate::suggestions::fetch(&engine, &query);
-                        let _ = tx.send((query, rows));
-                    });
-                }
-                TimeoutAction::Drop
-            },
-        );
+        if handle
+            .insert_source(
+                Timer::from_duration(delay.saturating_sub(self.suggest_state.changed.elapsed())),
+                move |_, _, ui: &mut Ui| {
+                    if !ui.closing && ui.exit.is_none() && ui.suggest_state.can_request() {
+                        let remaining = ui
+                            .suggest_state
+                            .debounce
+                            .delay(ui.suggest_state.in_flight)
+                            .saturating_sub(ui.suggest_state.changed.elapsed());
+                        if !remaining.is_zero() {
+                            return TimeoutAction::ToDuration(remaining);
+                        }
+                        if let Some((generation, query)) = ui.suggest_state.begin() {
+                            ui.redraw();
+                            let tx = ui.suggest_tx.clone();
+                            let engine = engine.clone();
+                            let custom = ui
+                                .config
+                                .search_engines
+                                .engines
+                                .iter()
+                                .find(|e| e.key == engine)
+                                .and_then(|e| e.suggest_url.clone());
+                            std::thread::spawn(move || {
+                                let start = Instant::now();
+                                let rows =
+                                    crate::suggestions::fetch(&engine, &query, custom.as_deref());
+                                let _ = tx.send(crate::suggestions::Response {
+                                    generation,
+                                    query,
+                                    rows,
+                                    elapsed: start.elapsed(),
+                                });
+                            });
+                        }
+                    }
+                    ui.suggest_state.timer = false;
+                    TimeoutAction::Drop
+                },
+            )
+            .is_err()
+        {
+            self.suggest_state.timer = false;
+        }
     }
 
     fn refresh(&mut self) {
         if self.options.suggest_engine.is_some() {
-            if self.suggest_state.query != self.query {
-                self.suggest_state.query = self.query.clone();
-                self.suggest_state.changed = Instant::now();
-                // Keep only still-relevant completions during typing; use exact
-                // session cache on backspace, never render a stale response.
-                let q = self.query.to_lowercase();
-                if !crate::suggestions::eligible(&self.query) {
-                    self.suggest_state.rows.clear();
-                } else if let Some((_, rows)) = self
-                    .suggest_state
-                    .cache
-                    .iter()
-                    .find(|(key, _)| key == &self.query)
-                {
-                    self.suggest_state.rows = rows.clone();
-                } else {
-                    self.suggest_state
-                        .rows
-                        .retain(|r| r.to_lowercase().starts_with(&q));
-                }
-                self.schedule_suggestions();
-            }
+            self.suggest_state.edit(&self.query, Instant::now());
+            self.schedule_suggestions();
             self.install_suggestions();
             return;
         }
         let query = Query::new(&self.query, &self.config.search);
         let app_search = self.mode == Mode::Apps && self.dmenu.is_none();
-        let narrow = app_search
+        let narrow = self.config.performance.incremental_search
+            && app_search
             && self
                 .previous_app_query
                 .as_deref()
@@ -964,7 +980,16 @@ impl Ui {
         if !self.configured || !self.config.window.auto_height {
             return;
         }
-        let count = self.hits.len();
+        // Resize only on the picker/query transition, not for every result.
+        let count = if self.options.web_engine_picker {
+            if self.engine_list_visible() {
+                crate::web_search::engine_count(&self.config.search_engines)
+            } else {
+                6
+            }
+        } else {
+            self.hits.len()
+        };
         let (width, height) = size_for(&self.config, &self.options, self.mode, count, count);
         let request = (width, height);
         if height != self.height && self.last_resize != Some(request) {
@@ -1033,6 +1058,7 @@ impl Ui {
 
     fn animate_selection(&mut self, from: f32, to: f32) {
         if !self.config.window.animations
+            || self.config.window.animation_duration_ms == 0
             || self.options.suggest_engine.is_some()
             || self.kind() != LayoutKind::List
             || self.hits.is_empty()
@@ -1075,7 +1101,9 @@ impl Ui {
             return;
         }
         if let Some((_, _, start)) = self.selection_anim {
-            if start.elapsed() >= Duration::from_millis(90) {
+            if start.elapsed()
+                >= Duration::from_millis(u64::from(self.config.window.animation_duration_ms))
+            {
                 self.selection_anim = None;
             } else {
                 self.schedule_selection_tick();
@@ -1274,6 +1302,17 @@ impl Ui {
         }
         if self.theme_picker() {
             self.theme_command("apply");
+            return;
+        }
+        if self.engine_list_visible() {
+            if let Some(label) = self
+                .hits
+                .get(self.selection)
+                .and_then(|hit| self.dmenu.as_ref()?.get(hit.index))
+            {
+                println!("{label}");
+                self.quit(crate::web_search::ENGINE_SELECTED);
+            }
             return;
         }
         if self.prompt_only {
@@ -1959,7 +1998,15 @@ impl Ui {
         scale: f32,
         colors: &Colors,
     ) {
-        let prompt = if self.prompt_only {
+        let prompt = if self.options.web_engine_picker && !self.engine_list_visible() {
+            format!(
+                "{} ❯ ",
+                crate::web_search::engine_name(
+                    &self.config.search_engines,
+                    self.options.suggest_engine.as_deref().unwrap_or("google")
+                )
+            )
+        } else if self.prompt_only {
             self.options
                 .prompt_only
                 .clone()
@@ -1970,12 +2017,14 @@ impl Ui {
                 .clone()
                 .unwrap_or_else(|| self.config.window.prompt.clone())
         };
-        let counter = if self.options.suggest_engine.is_some() {
+        let counter = if self.options.suggest_engine.is_some() && !self.engine_list_visible() {
             if self.suggest_state.in_flight > 0 && self.suggest_state.rows.is_empty() {
                 "Searching…".to_owned()
             } else {
                 String::new()
             }
+        } else if !self.config.window.show_selection_counter {
+            String::new()
         } else if self.options.multi_select {
             format!("{} selected", self.marked_rows.len())
         } else if self.hits.is_empty() {
@@ -2079,15 +2128,17 @@ impl Ui {
                 rgba(colors.accent),
             );
         }
-        self.text.draw(
-            canvas,
-            &counter,
-            geometry.header.x + geometry.header.w - counter_width,
-            text_y,
-            font * 0.8,
-            rgba(colors.counter),
-            counter_width,
-        );
+        if !counter.is_empty() {
+            self.text.draw(
+                canvas,
+                &counter,
+                geometry.header.x + geometry.header.w - counter_width,
+                text_y,
+                font * 0.8,
+                rgba(colors.counter),
+                counter_width,
+            );
+        }
     }
 
     fn paint_selection(
@@ -2105,7 +2156,9 @@ impl Ui {
         if self.selection < self.hits.len() {
             let mut index = self.selection as f32;
             if let Some((from, to, start)) = self.selection_anim {
-                let t = (start.elapsed().as_secs_f32() * 1000.0 / 90.0).clamp(0.0, 1.0);
+                let t = (start.elapsed().as_secs_f32() * 1000.0
+                    / self.config.window.animation_duration_ms.max(1) as f32)
+                    .clamp(0.0, 1.0);
                 let eased = t * t * (3.0 - 2.0 * t);
                 index = from + (to - from) * eased;
             }
@@ -2344,14 +2397,16 @@ impl Ui {
                 rgba(colors.background),
             );
         };
-        let Some(mut header) = canvas.band(border, first) else {
-            return false;
-        };
-        if dirty.is_some() {
-            clear(&mut header, border, first);
-            damage[0] = (border, first);
+        if repaint_list_header(dirty.is_some(), self.config.window.show_selection_counter) {
+            let Some(mut header) = canvas.band(border, first) else {
+                return false;
+            };
+            if dirty.is_some() {
+                clear(&mut header, border, first);
+                damage[0] = (border, first);
+            }
+            self.paint_header(&mut header, geometry, font, scale, &colors);
         }
-        self.paint_header(&mut header, geometry, font, scale, &colors);
         let mut damage_index = 1;
         for pos in self.scroll..end {
             if dirty.is_some_and(|rows| !rows.contains(&pos)) {
@@ -3596,14 +3651,26 @@ impl RepaintScope {
     }
 }
 
+fn repaint_list_header(partial: bool, show_counter: bool) -> bool {
+    !partial || show_counter
+}
+
 #[cfg(test)]
 mod repaint_tests {
-    use super::RepaintScope;
+    use super::{RepaintScope, repaint_list_header};
+
+    #[test]
+    fn hidden_counter_needs_no_partial_header_damage() {
+        assert!(repaint_list_header(false, false));
+        assert!(repaint_list_header(false, true));
+        assert!(repaint_list_header(true, true));
+        assert!(!repaint_list_header(true, false));
+    }
 
     #[test]
     fn rotated_buffers_repair_stale_selection() {
-        for slot_count in [2, 3] {
-            let mut slots = vec![(0usize, [false; 12], 0usize); slot_count];
+        for (slot_count, show) in [(2, true), (3, true), (2, false), (3, false)] {
+            let mut slots = vec![(0usize, [false; 12], show.then_some(0usize)); slot_count];
             for (_, rows, _) in &mut slots {
                 rows[0] = true;
             }
@@ -3615,9 +3682,11 @@ mod repaint_tests {
                 for index in dirty {
                     rows[index] = index == current;
                 }
-                *header = current;
+                if repaint_list_header(true, show) {
+                    *header = Some(current);
+                }
                 *stamp = current;
-                assert_eq!(*header, current);
+                assert_eq!(*header, show.then_some(current));
                 assert_eq!(rows.iter().filter(|selected| **selected).count(), 1);
                 assert!(rows[current]);
                 previous = current;
@@ -3665,7 +3734,7 @@ struct Ui {
     dmenu: Option<Vec<String>>,
     prompt_only: bool,
     suggest_state: crate::suggestions::State,
-    suggest_tx: calloop::channel::Sender<(String, Vec<String>)>,
+    suggest_tx: calloop::channel::Sender<crate::suggestions::Response>,
     apps: Vec<AppEntry>,
     images: Vec<ImageEntry>,
     hits: Vec<Hit>,

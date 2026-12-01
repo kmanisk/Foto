@@ -26,12 +26,22 @@ fn font_path(value: &str) -> Option<PathBuf> {
     path.is_absolute().then_some(path)
 }
 
-fn configured_paths() -> Vec<PathBuf> {
+fn configured_paths(override_file: Option<&Path>) -> Vec<PathBuf> {
     if let Some(path) = std::env::var_os("FOTO_FONT_FILE") {
         return vec![PathBuf::from(path)];
     }
-    dirs::config_dir()
-        .and_then(|dir| std::fs::read_to_string(dir.join("foto/font-file")).ok())
+    if let Some(path) = override_file
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| matches!(e, "ttf" | "otf" | "ttc"))
+    {
+        return vec![path.to_owned()];
+    }
+    override_file
+        .map(Path::to_owned)
+        .or_else(|| dirs::config_dir().map(|dir| dir.join("foto/font-file")))
+        .and_then(|path| std::fs::read_to_string(path).ok())
         .map(|value| {
             value
                 .lines()
@@ -87,8 +97,8 @@ fn locale() -> String {
 }
 
 impl FontSources {
-    pub(super) fn new(families: &[String], bold: bool) -> (FontSystem, Self) {
-        Self::with_paths(families, bold, configured_paths())
+    pub(super) fn new(families: &[String], bold: bool, file: Option<&Path>) -> (FontSystem, Self) {
+        Self::with_paths(families, bold, configured_paths(file))
     }
 
     pub(super) fn with_paths(

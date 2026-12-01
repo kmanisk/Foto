@@ -85,7 +85,9 @@ impl Geometry {
             row_height,
             cell_width: inner_w,
             cell_height: row_height,
-            gap,
+            // List rows are contiguous; the header gap is already included
+            // in content_y. Only grid cells have an additional stride gap.
+            gap: 0.0,
             columns: 1,
             grid_area: content,
             preview: None,
@@ -210,7 +212,7 @@ impl Geometry {
             LayoutKind::List => {
                 let row = ((y - self.content.y) / self.row_height).floor() as usize;
                 let index = scroll + row;
-                (index < count).then_some(index)
+                (row < self.visible_rows() && index < count).then_some(index)
             }
             LayoutKind::Grid => {
                 let column =
@@ -258,6 +260,50 @@ mod tests {
         assert!(geometry.header.y > 0.0);
         assert!(geometry.content.y + geometry.content.h <= 440.0);
         assert!(geometry.row_height >= 24.0);
+    }
+
+    #[test]
+    fn list_preview_keeps_every_matching_row_visible() {
+        for scale in [1.0, 1.35, 2.0] {
+            let mut m = metrics();
+            m.row_height = 25.0 * scale;
+            m.gap = 2.0 * scale;
+            let mut g = Geometry::list(&m);
+            for count in 1..=3 {
+                g.content.h = count as f32 * g.row_height;
+                assert_eq!(g.visible_rows(), count);
+                for row in 0..count {
+                    let rect = g.list_row_rect(row, 0);
+                    assert_eq!(
+                        g.index_at(
+                            rect.x + 1.0,
+                            rect.y + rect.h / 2.0,
+                            0,
+                            LayoutKind::List,
+                            count
+                        ),
+                        Some(row)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn list_incomplete_row_is_not_clickable() {
+        let mut g = Geometry::list(&metrics());
+        g.content.h = 2.5 * g.row_height;
+        assert_eq!(g.visible_rows(), 2);
+        assert_eq!(
+            g.index_at(
+                g.content.x + 1.0,
+                g.content.y + 2.25 * g.row_height,
+                0,
+                LayoutKind::List,
+                10
+            ),
+            None
+        );
     }
 
     #[test]

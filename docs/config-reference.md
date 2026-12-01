@@ -37,6 +37,7 @@ Every node is validated. Unknown keys, wrong types and out-of-range values fail 
 | `gap` | 8 | Header-to-list gap and list row gap. |
 | `row-height` | 0 | 0 derives the row height from the icon and font. |
 | `selection-radius` | 10 | Selected row pill radius. |
+| `show-selection-counter` | `#true` | Show current / total; hiding it also skips redundant partial header damage. |
 | `selection-bar` | `#true` | Accent bar on the selected row. |
 | `auto-height` | `#true` | Shrink the surface to the number of results (capped by `height`). |
 | `icon-background` | `#true` | Rounded tile behind application icons. |
@@ -93,11 +94,67 @@ custom theme. `foto theme list`, `foto theme new NAME --base THEME`,
 
 | Key | Default | Notes |
 |---|---|---|
-| `mode` | `"fzf"` | `fzf`, `substring`, `exact`. |
+| `mode` | `"fzf"` | `fzf`, `substring`, `exact`, `smart`. |
 | `smart-case` | `#true` | Uppercase in the query makes matching case-sensitive. |
 | `fields` | name, generic, comment, keywords, exec | Desktop fields considered. |
 | `min-fuzzy-length` | 2 | Reserved. |
 | `history` | `#true` | Use the frecency cache at `~/.local/state/foto/usage.json`. |
+
+## Native desktop and web-search modes
+
+For `--desktop` and `--web-search`, explicit keys in the native KDL file
+overlay the existing generated native profile. Missing keys preserve that
+profile; malformed native configuration is reported and the profile is
+retained. Applicable command-line options override the configuration.
+`--show-selection-counter` and `--hide-selection-counter` override the
+window counter option.
+
+```kdl
+window {
+    show-selection-counter #true
+}
+suggestions {
+    enabled #true
+    debounce-mode "adaptive"
+    fixed-debounce-ms 150
+    adaptive-fast-ms 85
+    adaptive-normal-ms 110
+    adaptive-slow-ms 130
+    adaptive-congestion-ms 225
+    cache-enabled #true
+    cache-max-entries 32
+    cache-max-bytes 32768
+    prefix-filter-enabled #true
+    max-concurrent-requests 2
+}
+search-engines {
+    default-engine "google"
+    // position "top"
+    engine "rustdocs" {
+        prefix "rs"
+        name "Rust Docs"
+        search-url "https://docs.rs/releases/search?query={query}"
+    }
+}
+performance {
+    // font-file "~/.config/foto/font-file"
+    icon-cache-max-bytes 2097152
+    icon-cache-max-entries 128
+    incremental-search #true
+}
+```
+
+The web picker opens on the built-in and configured engines; typing uses
+the default engine. Ctrl+E switches engines, and a bang prefix (for example
+`!rs ownership`) routes directly. Custom engine keys and prefixes must be
+unique, and HTTPS search and optional suggestion URL templates must contain
+exactly one `{query}` placeholder. Suggestions use the existing on-demand
+curl executable, not a linked HTTP crate. The invocation-local cache is
+bounded to 32 entries and 32 KiB payload; matching prefixes can display
+immediately while a fresh request is pending. Superseded responses cannot
+replace the current query's suggestions. The concurrency limit is at most two.
+See [the example configuration](../assets/config.example.kdl) for the
+remaining options and limits.
 
 ## apps
 

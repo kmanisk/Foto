@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Native engine selection and URL routing. The caller owns browser dispatch.
+use crate::{
+    cli::Cli,
+    config::{Config, Position, SearchEngines},
+};
 use anyhow::{Context, Result};
 use std::{
     fs::OpenOptions,
@@ -9,13 +13,14 @@ use std::{
     process::{Command, Stdio},
 };
 
-struct Engine {
-    id: &'static str,
-    name: &'static str,
-    url: &'static str,
-    aliases: &'static str,
+#[derive(Clone, Copy)]
+struct Engine<'a> {
+    id: &'a str,
+    name: &'a str,
+    url: &'a str,
+    aliases: &'a str,
 }
-const ENGINES: &[Engine] = &[
+const ENGINES: &[Engine<'static>] = &[
     Engine {
         id: "google",
         name: "Google",
@@ -121,18 +126,57 @@ fn label(e: &Engine) -> String {
         e.aliases.split_whitespace().next().unwrap_or("")
     )
 }
-fn selected(text: &str) -> Option<&'static Engine> {
-    ENGINES.iter().find(|e| label(e) == text)
-}
-fn bang(text: &str) -> Option<(&'static Engine, &str)> {
-    let text = text.strip_prefix('!')?;
-    let (name, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+fn engines(cfg: &SearchEngines) -> impl Iterator<Item = Engine<'_>> {
     ENGINES
         .iter()
+        .copied()
+        .chain(cfg.engines.iter().map(|e| Engine {
+            id: &e.key,
+            name: &e.name,
+            url: &e.search_url,
+            aliases: &e.prefix,
+        }))
+}
+pub(crate) fn reserved_engine_key(key: &str) -> bool {
+    ENGINES
+        .iter()
+        .any(|e| e.id == key || e.aliases.split_whitespace().any(|a| a == key))
+}
+pub(crate) fn engine_exists(cfg: &SearchEngines, key: &str) -> bool {
+    engines(cfg).any(|e| e.id == key)
+}
+pub(crate) fn engine_name<'a>(cfg: &'a SearchEngines, key: &str) -> &'a str {
+    engines(cfg)
+        .find(|e| e.id == key)
+        .map_or("Google", |e| e.name)
+}
+pub(crate) fn supports_suggestions(cfg: &SearchEngines, key: &str) -> bool {
+    crate::suggestions::supported(key)
+        || cfg
+            .engines
+            .iter()
+            .any(|e| e.key == key && e.suggest_url.is_some())
+}
+pub(crate) fn engine_labels(cfg: &SearchEngines) -> Vec<String> {
+    engines(cfg).map(|e| label(&e)).collect()
+}
+pub(crate) fn engine_count(cfg: &SearchEngines) -> usize {
+    ENGINES.len() + cfg.engines.len()
+}
+pub(crate) const ENGINE_SELECTED: i32 = 11;
+
+fn selected<'a>(cfg: &'a SearchEngines, text: &str) -> Option<Engine<'a>> {
+    engines(cfg).find(|e| label(e) == text)
+}
+fn bang<'a, 'b>(cfg: &'a SearchEngines, text: &'b str) -> Option<(Engine<'a>, &'b str)> {
+    let text = text.strip_prefix('!')?;
+    let (name, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    engines(cfg)
         .find(|e| {
-            e.aliases
-                .split_whitespace()
-                .any(|a| a.eq_ignore_ascii_case(name))
+            e.id.eq_ignore_ascii_case(name)
+                || e.aliases
+                    .split_whitespace()
+                    .any(|a| a.eq_ignore_ascii_case(name))
         })
         .map(|e| (e, rest.trim()))
 }
@@ -154,18 +198,69 @@ fn url(e: &Engine, text: &str) -> String {
     {
         return format!("https://{q}");
     }
-    format!("{}{}", e.url, encode(q))
+    if e.url.contains("{query}") {
+        e.url.replace("{query}", &encode(q))
+    } else {
+        format!("{}{}", e.url, encode(q))
+    }
 }
-fn menu(engine: Option<&Engine>, query: &str, floating: bool) -> Result<(i32, String)> {
+fn menu(
+    engine: Option<&Engine>,
+    query: &str,
+    cfg: &SearchEngines,
+    cli: &Cli,
+    initial: bool,
+) -> Result<(i32, String)> {
     let mut cmd = Command::new(std::env::current_exe()?);
     cmd.args(["--desktop", "--no-icons", "--width", "504"]);
-    if !floating {
-        cmd.arg("--top");
+    let position = if cli.top {
+        Some(Position::Top)
+    } else if cli.bottom {
+        Some(Position::Bottom)
+    } else {
+        cfg.position
+    };
+    match position {
+        Some(Position::Top) => {
+            cmd.arg("--top");
+        }
+        Some(Position::Bottom) => {
+            cmd.arg("--bottom");
+        }
+        _ => {}
+    }
+    if let Some(path) = &cli.config {
+        cmd.arg("--config").arg(path);
+    }
+    if let Some(theme) = &cli.theme {
+        cmd.args(["--theme", theme]);
+    }
+    if cli.hide_selection_counter {
+        cmd.arg("--hide-selection-counter");
+    }
+    if cli.show_selection_counter {
+        cmd.arg("--show-selection-counter");
     }
     if !query.is_empty() {
         cmd.args(["--search", query]);
     }
-    let rows = if let Some(e) = engine {
+    let default = engine.unwrap_or(&ENGINES[0]);
+    let rows = if initial {
+        cmd.args([
+            "--prompt-only",
+            "Search ❯ ",
+            "--suggest-engine",
+            default.id,
+            "--web-engine-picker",
+            "--custom-key",
+            "10:Ctrl+e",
+            "--lines",
+            &engine_count(cfg).to_string(),
+            "--mesg",
+            &format!("Select engine or type to search {}", default.name),
+        ]);
+        None
+    } else if let Some(e) = engine {
         cmd.args([
             "--prompt-only",
             &format!("{} ❯ ", e.name),
@@ -174,7 +269,7 @@ fn menu(engine: Option<&Engine>, query: &str, floating: bool) -> Result<(i32, St
             "--mesg",
             "Enter Search | Ctrl+E Engines | ↑↓ Suggestions",
         ]);
-        if crate::suggestions::supported(e.id) {
+        if supports_suggestions(cfg, e.id) {
             cmd.args(["--suggest-engine", e.id, "--lines", "6"]);
         }
         None
@@ -185,11 +280,11 @@ fn menu(engine: Option<&Engine>, query: &str, floating: bool) -> Result<(i32, St
             "--prompt",
             "Search ❯ ",
             "--lines",
-            &ENGINES.len().to_string(),
+            &engine_count(cfg).to_string(),
             "--mesg",
-            "Google default | Select engine or type a query",
+            "Select engine or type a query",
         ]);
-        Some(ENGINES.iter().map(label).collect::<Vec<_>>().join("\n") + "\n")
+        Some(engine_labels(cfg).join("\n") + "\n")
     };
     let mut child = cmd
         .stdin(if rows.is_some() {
@@ -210,7 +305,7 @@ fn menu(engine: Option<&Engine>, query: &str, floating: bool) -> Result<(i32, St
         String::from_utf8_lossy(&out.stdout).trim().to_owned(),
     ))
 }
-fn execute(floating: bool) -> Result<i32> {
+fn execute(cli: &Cli) -> Result<i32> {
     if std::env::var_os("WAYLAND_DISPLAY").is_none() {
         return Ok(75);
     }
@@ -238,29 +333,29 @@ fn execute(floating: bool) -> Result<i32> {
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Ok(0);
     }
-    let (code, text) = menu(None, "", floating)?;
-    if code != 0 || text.is_empty() {
-        return Ok(if code == 75 { 75 } else { 0 });
-    }
-    let mut engine = if let Some(e) = selected(&text) {
-        e
-    } else if let Some((e, q)) = bang(&text) {
-        if !q.is_empty() {
-            println!("{}", url(e, q));
-            return Ok(0);
-        }
-        e
-    } else {
-        println!("{}", url(&ENGINES[0], &text));
-        return Ok(0);
-    };
+    let cfg = Config::default()
+        .native_overrides(&crate::config::config_path(cli.config.as_deref()))
+        .search_engines;
+    let mut engine = engines(&cfg)
+        .find(|e| e.id == cfg.default_engine.as_deref().unwrap_or("google"))
+        .unwrap_or(ENGINES[0]);
     let mut query = String::new();
+    let mut initial = true;
     loop {
-        let (code, text) = menu(Some(engine), &query, floating)?;
+        let (code, text) = menu(Some(&engine), &query, &cfg, cli, initial)?;
+        initial = false;
+        if code == ENGINE_SELECTED {
+            let Some(chosen) = selected(&cfg, &text) else {
+                return Ok(75);
+            };
+            engine = chosen;
+            query.clear();
+            continue;
+        }
         if code == 10 {
-            let (c, label) = menu(None, "", floating)?;
+            let (c, label) = menu(None, "", &cfg, cli, false)?;
             if c == 0 {
-                if let Some(e) = selected(&label) {
+                if let Some(e) = selected(&cfg, &label) {
                     engine = e;
                 } else {
                     return Ok(0);
@@ -274,21 +369,21 @@ fn execute(floating: bool) -> Result<i32> {
         if code != 0 || text.is_empty() {
             return Ok(if code == 75 { 75 } else { 0 });
         }
-        if let Some((e, q)) = bang(&text) {
+        if let Some((e, q)) = bang(&cfg, &text) {
             engine = e;
             if q.is_empty() {
                 query.clear();
                 continue;
             }
-            println!("{}", url(e, q));
+            println!("{}", url(&e, q));
         } else {
-            println!("{}", url(engine, &text));
+            println!("{}", url(&engine, &text));
         }
         return Ok(0);
     }
 }
-pub fn run(floating: bool) -> i32 {
-    match execute(floating) {
+pub fn run(cli: &Cli) -> i32 {
+    match execute(cli) {
         Ok(code) => code,
         Err(err) => {
             eprintln!("foto web search: {err:#}");
@@ -300,7 +395,34 @@ pub fn run(floating: bool) -> i32 {
 mod tests {
     use super::*;
     #[test]
+    fn custom_engine_route_and_bang() {
+        let c = Config::parse(
+            std::path::Path::new("test.kdl"),
+            r#"
+            search-engines {
+                engine "rustdocs" {
+                    prefix "rs"
+                    name "Rust Docs"
+                    search-url "https://docs.rs/releases/search?query={query}"
+                }
+            }
+        "#,
+        )
+        .unwrap();
+        let cfg = &c.search_engines;
+        assert_eq!(engine_count(cfg), 15);
+        let (e, q) = bang(cfg, "!rs a & b").unwrap();
+        assert_eq!(
+            url(&e, q),
+            "https://docs.rs/releases/search?query=a%20%26%20b"
+        );
+        assert_eq!(selected(cfg, "Rust Docs  !rs").unwrap().id, "rustdocs");
+        assert!(!supports_suggestions(cfg, e.id));
+    }
+
+    #[test]
     fn routing() {
+        let cfg = SearchEngines::default();
         assert_eq!(
             url(&ENGINES[0], "abcderf"),
             "https://www.google.com/search?q=abcderf"
@@ -313,17 +435,17 @@ mod tests {
             url(&ENGINES[0], "example.org/path"),
             "https://example.org/path"
         );
-        assert_eq!(bang("!yt linux gaming").unwrap().0.id, "youtube");
-        assert_eq!(bang("!yt linux gaming").unwrap().1, "linux gaming");
-        assert!(bang("!unknown").is_none());
-        assert_eq!(selected("YouTube  !yt").unwrap().id, "youtube");
+        assert_eq!(bang(&cfg, "!yt linux gaming").unwrap().0.id, "youtube");
+        assert_eq!(bang(&cfg, "!yt linux gaming").unwrap().1, "linux gaming");
+        assert!(bang(&cfg, "!unknown").is_none());
+        assert_eq!(selected(&cfg, "YouTube  !yt").unwrap().id, "youtube");
         assert_eq!(ENGINES.len(), 14);
         assert_eq!(
-            url(bang("!a laptop").unwrap().0, "laptop"),
+            url(&bang(&cfg, "!a laptop").unwrap().0, "laptop"),
             "https://www.amazon.in/s?k=laptop"
         );
         assert_eq!(
-            url(bang("!aus laptop").unwrap().0, "laptop"),
+            url(&bang(&cfg, "!aus laptop").unwrap().0, "laptop"),
             "https://www.amazon.com/s?k=laptop"
         );
     }

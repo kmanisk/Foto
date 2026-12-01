@@ -153,6 +153,8 @@ pub struct WindowConfig {
     pub row_height: f32,
     pub selection_radius: f32,
     pub selection_bar: bool,
+    pub show_selection_counter: bool,
+    pub animation_duration_ms: u32,
     pub auto_height: bool,
     pub icon_background: bool,
     pub close_on_focus_loss: bool,
@@ -179,6 +181,8 @@ impl Default for WindowConfig {
             row_height: 0.0,
             selection_radius: 10.0,
             selection_bar: true,
+            show_selection_counter: true,
+            animation_duration_ms: 90,
             auto_height: true,
             icon_background: true,
             close_on_focus_loss: true,
@@ -193,6 +197,7 @@ impl Default for WindowConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MatchMode {
     Fzf,
+    Smart,
     Substring,
     Exact,
 }
@@ -422,6 +427,79 @@ impl Default for Keybinds {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DebounceMode {
+    Adaptive,
+    Fixed,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SuggestionConfig {
+    pub enabled: bool,
+    pub mode: DebounceMode,
+    pub fixed_ms: u64,
+    pub fast_ms: u64,
+    pub normal_ms: u64,
+    pub slow_ms: u64,
+    pub congestion_ms: u64,
+    pub cache_enabled: bool,
+    pub cache_entries: usize,
+    pub cache_bytes: usize,
+    pub prefix_filter: bool,
+    pub concurrency: usize,
+}
+impl Default for SuggestionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            mode: DebounceMode::Adaptive,
+            fixed_ms: 150,
+            fast_ms: 85,
+            normal_ms: 110,
+            slow_ms: 130,
+            congestion_ms: 225,
+            cache_enabled: true,
+            cache_entries: 32,
+            cache_bytes: 32768,
+            prefix_filter: true,
+            concurrency: 2,
+        }
+    }
+}
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    pub key: String,
+    pub prefix: String,
+    pub name: String,
+    pub search_url: String,
+    pub suggest_url: Option<String>,
+}
+#[derive(Debug, Clone, Default)]
+pub struct SearchEngines {
+    pub default_engine: Option<String>,
+    pub position: Option<Position>,
+    pub engines: Vec<EngineConfig>,
+}
+#[derive(Debug, Clone)]
+pub struct PerformanceConfig {
+    pub font_file: Option<PathBuf>,
+    pub icon_cache_bytes: usize,
+    pub icon_cache_entries: usize,
+    pub incremental_search: bool,
+    pub smart_case: Option<bool>,
+}
+impl Default for PerformanceConfig {
+    fn default() -> Self {
+        Self {
+            font_file: None,
+            icon_cache_bytes: 2 * 1024 * 1024,
+            icon_cache_entries: 128,
+            incremental_search: true,
+            smart_case: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub config_version: u32,
@@ -439,6 +517,9 @@ pub struct Config {
     pub effects: EffectsConfig,
     pub wallpaper: WallpaperConfig,
     pub keybinds: Keybinds,
+    pub suggestions: SuggestionConfig,
+    pub search_engines: SearchEngines,
+    pub performance: PerformanceConfig,
 }
 
 impl Default for Config {
@@ -462,6 +543,9 @@ impl Default for Config {
             effects: EffectsConfig::default(),
             wallpaper: WallpaperConfig::default(),
             keybinds: Keybinds::default(),
+            suggestions: SuggestionConfig::default(),
+            search_engines: SearchEngines::default(),
+            performance: PerformanceConfig::default(),
         }
     }
 }
@@ -564,6 +648,33 @@ impl Config {
     }
 
     pub fn parse(path: &Path, source: &str) -> Result<Self, ConfigError> {
+        Self::parse_over(path, source, Self::default(), false)
+    }
+
+    /// Apply only the explicitly supplied keys over the embedded native profile.
+    pub fn native_overrides(self, path: &Path) -> Self {
+        match std::fs::read_to_string(path) {
+            Ok(source) => match Self::parse_over(path, &source, self.clone(), true) {
+                Ok(config) => config,
+                Err(err) => {
+                    eprintln!("foto: ignoring invalid native config: {err}");
+                    self
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => self,
+            Err(err) => {
+                eprintln!("foto: cannot read {}: {err}", path.display());
+                self
+            }
+        }
+    }
+
+    fn parse_over(
+        path: &Path,
+        source: &str,
+        mut config: Self,
+        native: bool,
+    ) -> Result<Self, ConfigError> {
         let doc = KdlDocument::parse(source).map_err(|err| {
             // kdl diagnostics point at the offending range; report its start.
             let mut error = ConfigError::new(path, format!("invalid KDL: {err}"));
@@ -575,8 +686,6 @@ impl Config {
             }
             error
         })?;
-        let mut config = Self::default();
-
         for node in doc.nodes() {
             let name = node.name().value();
             match name {
@@ -641,15 +750,22 @@ impl Config {
                 "namespace" => config.namespace = string_arg(path, source, node, 0)?.to_string(),
                 "icon-theme" => config.icon_theme = string_arg(path, source, node, 0)?.to_string(),
                 "use-bold" => config.use_bold = bool_arg(path, source, node, 0)?,
-                "window" => config.window = parse_window(path, source, node)?,
+                "window" => config.window = parse_window(path, source, node, config.window)?,
                 "colors" => {
                     config.colors = parse_colors(path, source, node, config.colors.clone())?
                 }
-                "search" => config.search = parse_search(path, source, node)?,
+                "search" => config.search = parse_search(path, source, node, config.search)?,
                 "apps" => config.apps = parse_apps(path, source, node)?,
                 "effects" => config.effects = parse_effects(path, source, node)?,
                 "keybinds" => config.keybinds = parse_keybinds(path, source, node)?,
                 "wallpaper" => config.wallpaper = parse_wallpaper(path, source, node)?,
+                "suggestions" => {
+                    config.suggestions = parse_suggestions(path, source, node, config.suggestions)?
+                }
+                "search-engines" => config.search_engines = parse_engines(path, source, node)?,
+                "performance" => {
+                    config.performance = parse_performance(path, source, node, config.performance)?
+                }
                 other => {
                     return Err(ConfigError::at(
                         path,
@@ -661,23 +777,25 @@ impl Config {
             }
         }
 
-        match Theme::builtin(&config.theme_name) {
-            Some(theme) => config.colors = theme.colors,
-            None => match custom_theme_colors(path, &config.theme_name)? {
-                Some(colors) => config.colors = colors,
-                None => {
-                    return Err(ConfigError::new(
-                        path,
-                        format!(
-                            "unknown theme '{}' (built-in: {}; or put colors in {}/themes/{}.kdl)",
-                            config.theme_name,
-                            Theme::builtin_names().join(", "),
-                            path.parent().unwrap_or(Path::new(".")).display(),
-                            config.theme_name
-                        ),
-                    ));
-                }
-            },
+        if !native || doc.get("theme").is_some() {
+            match Theme::builtin(&config.theme_name) {
+                Some(theme) => config.colors = theme.colors,
+                None => match custom_theme_colors(path, &config.theme_name)? {
+                    Some(colors) => config.colors = colors,
+                    None => {
+                        return Err(ConfigError::new(
+                            path,
+                            format!(
+                                "unknown theme '{}' (built-in: {}; or put colors in {}/themes/{}.kdl)",
+                                config.theme_name,
+                                Theme::builtin_names().join(", "),
+                                path.parent().unwrap_or(Path::new(".")).display(),
+                                config.theme_name
+                            ),
+                        ));
+                    }
+                },
+            }
         }
         // Colors in the file override the theme, so re-apply them.
         for node in doc.nodes() {
@@ -686,6 +804,9 @@ impl Config {
             }
         }
 
+        if let Some(smart_case) = config.performance.smart_case {
+            config.search.smart_case = smart_case;
+        }
         validate(path, &config)?;
         Ok(config)
     }
@@ -780,8 +901,12 @@ fn custom_theme_inner(
     Ok(Some(colors))
 }
 
-fn parse_window(path: &Path, source: &str, node: &KdlNode) -> Result<WindowConfig, ConfigError> {
-    let mut window = WindowConfig::default();
+fn parse_window(
+    path: &Path,
+    source: &str,
+    node: &KdlNode,
+    mut window: WindowConfig,
+) -> Result<WindowConfig, ConfigError> {
     let children = node.children().ok_or_else(|| {
         ConfigError::at(path, source, node.span(), "window needs a { ... } block")
     })?;
@@ -818,6 +943,12 @@ fn parse_window(path: &Path, source: &str, node: &KdlNode) -> Result<WindowConfi
                 window.selection_radius = float_arg(path, source, child, 0)? as f32
             }
             "selection-bar" => window.selection_bar = bool_arg(path, source, child, 0)?,
+            "show-selection-counter" => {
+                window.show_selection_counter = bool_arg(path, source, child, 0)?
+            }
+            "animation-duration-ms" => {
+                window.animation_duration_ms = int_arg(path, source, child, 0)?.clamp(0, 500) as u32
+            }
             "auto-height" => window.auto_height = bool_arg(path, source, child, 0)?,
             "icon-background" => window.icon_background = bool_arg(path, source, child, 0)?,
             "close-on-focus-loss" => window.close_on_focus_loss = bool_arg(path, source, child, 0)?,
@@ -879,8 +1010,12 @@ fn parse_colors(
     Ok(colors)
 }
 
-fn parse_search(path: &Path, source: &str, node: &KdlNode) -> Result<SearchConfig, ConfigError> {
-    let mut search = SearchConfig::default();
+fn parse_search(
+    path: &Path,
+    source: &str,
+    node: &KdlNode,
+    mut search: SearchConfig,
+) -> Result<SearchConfig, ConfigError> {
     let children = node.children().ok_or_else(|| {
         ConfigError::at(path, source, node.span(), "search needs a { ... } block")
     })?;
@@ -889,6 +1024,7 @@ fn parse_search(path: &Path, source: &str, node: &KdlNode) -> Result<SearchConfi
             "mode" => {
                 search.mode = match string_arg(path, source, child, 0)? {
                     "fzf" => MatchMode::Fzf,
+                    "smart" => MatchMode::Smart,
                     "substring" => MatchMode::Substring,
                     "exact" => MatchMode::Exact,
                     other => {
@@ -939,6 +1075,190 @@ fn parse_search(path: &Path, source: &str, node: &KdlNode) -> Result<SearchConfi
         }
     }
     Ok(search)
+}
+
+fn block<'a>(path: &Path, source: &str, node: &'a KdlNode) -> Result<&'a [KdlNode], ConfigError> {
+    node.children()
+        .map(KdlDocument::nodes)
+        .ok_or_else(|| ConfigError::at(path, source, node.span(), "expected a block"))
+}
+fn parse_suggestions(
+    path: &Path,
+    source: &str,
+    node: &KdlNode,
+    mut cfg: SuggestionConfig,
+) -> Result<SuggestionConfig, ConfigError> {
+    for child in block(path, source, node)? {
+        let number = |lo, hi| int_arg(path, source, child, 0).map(|n| n.clamp(lo, hi) as u64);
+        let boolean = || bool_arg(path, source, child, 0);
+        match child.name().value() {
+            "enabled" => cfg.enabled = boolean()?,
+            "debounce-mode" => {
+                cfg.mode = match string_arg(path, source, child, 0)? {
+                    "adaptive" => DebounceMode::Adaptive,
+                    "fixed" => DebounceMode::Fixed,
+                    _ => {
+                        return Err(ConfigError::at(
+                            path,
+                            source,
+                            child.span(),
+                            "debounce-mode must be adaptive or fixed",
+                        ));
+                    }
+                }
+            }
+            "fixed-debounce-ms" => cfg.fixed_ms = number(85, 250)?,
+            "adaptive-fast-ms" => cfg.fast_ms = number(85, 250)?,
+            "adaptive-normal-ms" => cfg.normal_ms = number(85, 250)?,
+            "adaptive-slow-ms" => cfg.slow_ms = number(85, 250)?,
+            "adaptive-congestion-ms" => cfg.congestion_ms = number(85, 250)?,
+            "cache-enabled" => cfg.cache_enabled = boolean()?,
+            "cache-max-entries" => cfg.cache_entries = number(1, 32)? as usize,
+            "cache-max-bytes" => cfg.cache_bytes = number(1, 32768)? as usize,
+            "prefix-filter-enabled" => cfg.prefix_filter = boolean()?,
+            "max-concurrent-requests" => cfg.concurrency = number(1, 2)? as usize,
+            other => return Err(unknown_key(path, source, child, other)),
+        }
+    }
+    cfg.normal_ms = cfg.normal_ms.max(cfg.fast_ms);
+    cfg.slow_ms = cfg.slow_ms.max(cfg.normal_ms);
+    cfg.congestion_ms = cfg.congestion_ms.max(cfg.slow_ms);
+    Ok(cfg)
+}
+fn parse_performance(
+    path: &Path,
+    source: &str,
+    node: &KdlNode,
+    mut cfg: PerformanceConfig,
+) -> Result<PerformanceConfig, ConfigError> {
+    for child in block(path, source, node)? {
+        match child.name().value() {
+            "font-file" => {
+                let raw = string_arg(path, source, child, 0)?;
+                cfg.font_file = if raw.is_empty() {
+                    None
+                } else if let Some(rel) = raw.strip_prefix("~/") {
+                    dirs::home_dir().map(|home| home.join(rel))
+                } else if Path::new(raw).is_absolute() {
+                    Some(PathBuf::from(raw))
+                } else {
+                    return Err(ConfigError::at(
+                        path,
+                        source,
+                        child.span(),
+                        "font-file must be an absolute path or ~/ path",
+                    ));
+                };
+            }
+            "icon-cache-max-bytes" => {
+                cfg.icon_cache_bytes =
+                    int_arg(path, source, child, 0)?.clamp(0, 2 * 1024 * 1024) as usize
+            }
+            "icon-cache-max-entries" => {
+                cfg.icon_cache_entries = int_arg(path, source, child, 0)?.clamp(0, 128) as usize
+            }
+            "incremental-search" => cfg.incremental_search = bool_arg(path, source, child, 0)?,
+            "smart-case" => cfg.smart_case = Some(bool_arg(path, source, child, 0)?),
+            other => return Err(unknown_key(path, source, child, other)),
+        }
+    }
+    Ok(cfg)
+}
+fn parse_engines(path: &Path, source: &str, node: &KdlNode) -> Result<SearchEngines, ConfigError> {
+    let mut cfg = SearchEngines::default();
+    for child in block(path, source, node)? {
+        match child.name().value() {
+            "default-engine" => {
+                cfg.default_engine = Some(string_arg(path, source, child, 0)?.to_owned())
+            }
+            "position" => {
+                cfg.position = Some(match string_arg(path, source, child, 0)? {
+                    "top" => Position::Top,
+                    "bottom" => Position::Bottom,
+                    "center" => Position::Center,
+                    _ => {
+                        return Err(ConfigError::at(
+                            path,
+                            source,
+                            child.span(),
+                            "position must be top, bottom or center",
+                        ));
+                    }
+                })
+            }
+            "engine" => {
+                let key = string_arg(path, source, child, 0)?.to_owned();
+                let mut e = EngineConfig {
+                    prefix: key.clone(),
+                    name: key.clone(),
+                    key,
+                    search_url: String::new(),
+                    suggest_url: None,
+                };
+                for field in block(path, source, child)? {
+                    let value = string_arg(path, source, field, 0)?.to_owned();
+                    match field.name().value() {
+                        "prefix" => e.prefix = value,
+                        "name" => e.name = value,
+                        "search-url" => e.search_url = value,
+                        "suggest-url" => e.suggest_url = Some(value),
+                        other => return Err(unknown_key(path, source, field, other)),
+                    }
+                }
+                let valid_key = |k: &str| {
+                    !k.is_empty()
+                        && k.len() <= 48
+                        && k.bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                };
+                let valid_url = |u: &str| {
+                    u.starts_with("https://")
+                        && u.len() <= 2048
+                        && u.matches("{query}").count() == 1
+                        && !u
+                            .chars()
+                            .any(|c| c.is_whitespace() || c.is_control() || c == '"' || c == '\\')
+                };
+                if !valid_key(&e.key)
+                    || !valid_key(&e.prefix)
+                    || e.name.is_empty()
+                    || e.name.len() > 96
+                    || e.name.chars().any(char::is_control)
+                    || !valid_url(&e.search_url)
+                    || e.suggest_url.as_deref().is_some_and(|u| !valid_url(u))
+                    || crate::web_search::reserved_engine_key(&e.key)
+                    || crate::web_search::reserved_engine_key(&e.prefix)
+                    || cfg.engines.iter().any(|old| {
+                        old.key == e.key
+                            || old.key == e.prefix
+                            || old.prefix == e.key
+                            || old.prefix == e.prefix
+                    })
+                    || cfg.engines.len() >= 32
+                {
+                    return Err(ConfigError::at(
+                        path,
+                        source,
+                        child.span(),
+                        "invalid or duplicate custom search engine",
+                    ));
+                }
+                cfg.engines.push(e);
+            }
+            other => return Err(unknown_key(path, source, child, other)),
+        }
+    }
+    if let Some(key) = cfg.default_engine.as_deref()
+        && !crate::web_search::engine_exists(&cfg, key)
+    {
+        return Err(ConfigError::at(
+            path,
+            source,
+            node.span(),
+            "unknown default-engine",
+        ));
+    }
+    Ok(cfg)
 }
 
 fn parse_apps(path: &Path, source: &str, node: &KdlNode) -> Result<AppsConfig, ConfigError> {
@@ -1008,7 +1328,8 @@ fn parse_keybinds(path: &Path, source: &str, node: &KdlNode) -> Result<Keybinds,
 }
 
 pub fn parse_cli_chord(raw: &str) -> Result<KeyChord, String> {
-    parse_chord(Path::new("command-line"), raw, (0, raw.len()).into(), raw).map_err(|err| err.to_string())
+    parse_chord(Path::new("command-line"), raw, (0, raw.len()).into(), raw)
+        .map_err(|err| err.to_string())
 }
 
 fn parse_chord(
@@ -1609,6 +1930,14 @@ impl Config {
             self.window.hide_before_typing
         ));
         out.push_str(&format!("    animations #{}\n", self.window.animations));
+        out.push_str(&format!(
+            "    show-selection-counter #{}\n",
+            self.window.show_selection_counter
+        ));
+        out.push_str(&format!(
+            "    animation-duration-ms {}\n",
+            self.window.animation_duration_ms
+        ));
         out.push_str(&format!("    prompt {}\n", kdl_string(&self.window.prompt)));
         out.push_str(&format!(
             "    placeholder {}\n",
@@ -1645,6 +1974,7 @@ impl Config {
             "    mode \"{}\"\n",
             match self.search.mode {
                 MatchMode::Fzf => "fzf",
+                MatchMode::Smart => "smart",
                 MatchMode::Substring => "substring",
                 MatchMode::Exact => "exact",
             }
@@ -1664,6 +1994,49 @@ impl Config {
             self.search.min_fuzzy_length
         ));
         out.push_str(&format!("    history #{}\n", self.search.history));
+        out.push_str("}\n\n");
+        let s = &self.suggestions;
+        out.push_str(&format!("suggestions {{\n    enabled #{}\n    debounce-mode \"{}\"\n    fixed-debounce-ms {}\n    adaptive-fast-ms {}\n    adaptive-normal-ms {}\n    adaptive-slow-ms {}\n    adaptive-congestion-ms {}\n    cache-enabled #{}\n    cache-max-entries {}\n    cache-max-bytes {}\n    prefix-filter-enabled #{}\n    max-concurrent-requests {}\n}}\n\n",
+            s.enabled, if s.mode == DebounceMode::Adaptive {"adaptive"} else {"fixed"}, s.fixed_ms, s.fast_ms, s.normal_ms, s.slow_ms, s.congestion_ms, s.cache_enabled, s.cache_entries, s.cache_bytes, s.prefix_filter, s.concurrency));
+        out.push_str("search-engines {\n");
+        if let Some(key) = &self.search_engines.default_engine {
+            out.push_str(&format!("    default-engine {}\n", kdl_string(key)));
+        }
+        if let Some(position) = self.search_engines.position {
+            out.push_str(&format!(
+                "    position \"{}\"\n",
+                match position {
+                    Position::Top => "top",
+                    Position::Bottom => "bottom",
+                    Position::Center => "center",
+                }
+            ));
+        }
+        for e in &self.search_engines.engines {
+            out.push_str(&format!(
+                "    engine {} {{\n        prefix {}\n        name {}\n        search-url {}\n",
+                kdl_string(&e.key),
+                kdl_string(&e.prefix),
+                kdl_string(&e.name),
+                kdl_string(&e.search_url)
+            ));
+            if let Some(url) = &e.suggest_url {
+                out.push_str(&format!("        suggest-url {}\n", kdl_string(url)));
+            }
+            out.push_str("    }\n");
+        }
+        out.push_str("}\n\nperformance {\n");
+        let p = &self.performance;
+        if let Some(path) = &p.font_file {
+            out.push_str(&format!(
+                "    font-file {}\n",
+                kdl_string(&path.to_string_lossy())
+            ));
+        }
+        out.push_str(&format!("    icon-cache-max-bytes {}\n    icon-cache-max-entries {}\n    incremental-search #{}\n", p.icon_cache_bytes, p.icon_cache_entries, p.incremental_search));
+        if let Some(smart) = p.smart_case {
+            out.push_str(&format!("    smart-case #{smart}\n"));
+        }
         out.push_str("}\n\n");
         out.push_str("apps {\n");
         out.push_str(&format!(
@@ -2015,6 +2388,105 @@ mod tests {
         assert_eq!(reparsed.colors.background, config.colors.background);
         assert_eq!(reparsed.wallpaper.backend, config.wallpaper.backend);
         assert_eq!(reparsed.font_families, config.font_families);
+    }
+
+    #[test]
+    fn native_polish_clamps_and_preserves_profile() {
+        let path = Path::new("/tmp/config.kdl");
+        let mut base = Config::default();
+        base.window.width = 336;
+        base.search.mode = MatchMode::Smart;
+        let c = Config::parse_over(
+            path,
+            r#"
+            window { show-selection-counter #false; animation-duration-ms 9999 }
+            suggestions {
+                debounce-mode "fixed"
+                fixed-debounce-ms 1
+                max-concurrent-requests 9
+                cache-max-entries 999
+                cache-max-bytes 999999
+            }
+            performance {
+                icon-cache-max-bytes -100
+                icon-cache-max-entries 999
+                incremental-search #false
+                smart-case #false
+            }
+        "#,
+            base,
+            true,
+        )
+        .unwrap();
+        assert_eq!(c.window.width, 336);
+        assert_eq!(c.search.mode, MatchMode::Smart);
+        assert!(!c.window.show_selection_counter);
+        assert_eq!(c.window.animation_duration_ms, 500);
+        assert_eq!(c.suggestions.mode, DebounceMode::Fixed);
+        assert_eq!(c.suggestions.fixed_ms, 85);
+        assert_eq!(c.suggestions.concurrency, 2);
+        assert_eq!(c.suggestions.cache_entries, 32);
+        assert_eq!(c.suggestions.cache_bytes, 32768);
+        assert_eq!(c.performance.icon_cache_bytes, 0);
+        assert_eq!(c.performance.icon_cache_entries, 128);
+        assert!(!c.performance.incremental_search);
+        assert!(!c.search.smart_case);
+        let roundtrip = parse(&c.to_kdl()).unwrap();
+        assert!(!roundtrip.window.show_selection_counter);
+        assert_eq!(roundtrip.suggestions.fixed_ms, 85);
+    }
+
+    #[test]
+    fn malformed_native_override_falls_back_as_a_unit() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("config.kdl");
+        let mut base = Config::default();
+        base.window.width = 336;
+        std::fs::write(&path, "window { show-selection-counter #false; unknown 1 }").unwrap();
+        let got = base.clone().native_overrides(&path);
+        assert!(got.window.show_selection_counter);
+        assert_eq!(got.window.width, 336);
+        assert_eq!(
+            base.native_overrides(&d.path().join("missing.kdl"))
+                .window
+                .width,
+            336
+        );
+    }
+
+    #[test]
+    fn custom_engine_templates_validate_and_roundtrip() {
+        let c = parse(
+            r#"
+            search-engines {
+                default-engine "rustdocs"
+                position "bottom"
+                engine "rustdocs" {
+                    prefix "rs"
+                    name "Rust Docs"
+                    search-url "https://docs.rs/releases/search?query={query}"
+                }
+            }
+        "#,
+        )
+        .unwrap();
+        assert_eq!(c.search_engines.default_engine.as_deref(), Some("rustdocs"));
+        assert_eq!(c.search_engines.position, Some(Position::Bottom));
+        assert_eq!(
+            parse(&c.to_kdl()).unwrap().search_engines.engines[0].prefix,
+            "rs"
+        );
+        assert!(parse(r#"search-engines { default-engine "missing" }"#).is_err());
+        assert!(
+            parse(
+                r#"search-engines { engine "g" { search-url "https://example.org/?q={query}" } }"#
+            )
+            .is_err()
+        );
+        assert!(
+            parse(r#"search-engines { engine "custom" { search-url "file:///etc/{query}" } }"#)
+                .is_err()
+        );
     }
 
     #[test]
