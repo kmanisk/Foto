@@ -1,6 +1,6 @@
-# foto
+# Foto — optimized Wayland launcher fork
 
-[![CI](https://github.com/SONGOKU00mjk/Foto/actions/workflows/ci.yml/badge.svg)](https://github.com/SONGOKU00mjk/Foto/actions/workflows/ci.yml)
+[![Upstream CI](https://github.com/SONGOKU00mjk/Foto/actions/workflows/ci.yml/badge.svg)](https://github.com/SONGOKU00mjk/Foto/actions/workflows/ci.yml)
 [![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
 [![Version](https://img.shields.io/badge/version-0.2.5-informational.svg)](CHANGELOG.md)
 [![Wayland](https://img.shields.io/badge/Wayland-layer--shell-7aa2f7.svg)](https://wayland.freedesktop.org/)
@@ -10,6 +10,88 @@ Wayland compositors implementing `zwlr_layer_shell_v1` (niri, sway, Hyprland,
 river). It replaces fuzzel-style launchers while adding a visual wallpaper
 browser, a native background daemon, KDL configuration and a deliberately small
 runtime footprint: no GTK, no Qt, no GPU requirement.
+
+## About this fork
+
+[kmanisk/Foto](https://github.com/kmanisk/Foto) is an independently maintained
+GPL-3.0-only fork of [SONGOKU00mjk/Foto](https://github.com/SONGOKU00mjk/Foto),
+based on upstream v0.2.5 (commit `c121939`). Credit for the original launcher,
+wallpaper picker and renderer belongs to the upstream project. This fork
+focuses on low-latency, on-demand launcher and selector workflows on Sway,
+while retaining the original Wayland and wallpaper features.
+
+### What changed
+
+- **Native menus:** `--desktop`, `--bookmarks` and `--web-search`, native
+  palette/scale integration, application previews, custom selector actions,
+  keyboard navigation and managed workspace protection.
+- **Faster rendering:** reusable Wayland SHM buffers, partial damage,
+  coalesced animation frames, bounded text and icon caches, target-size icon
+  decoding and lazy thumbnail work. Stage 1.1 reclaims old SHM pools on
+  web-panel resize and avoids duplicate same-size configure redraws.
+- **Faster startup and application search:** selective font loading instead
+  of scanning all system fonts, incremental substring ranking, title-first
+  smart matching, bounded typo recovery, and icon-context fallback.
+- **Native web search:** 14 built-in engines, Google fallback, bang shortcuts
+  and Ctrl+E engine switching. Seven providers support live autocomplete;
+  HTTPS uses the existing on-demand curl executable, not a resident service
+  or a linked HTTP client.
+- **Stage 1.1 suggestions:** adaptive debounce, 32-entry/32 KiB bounded
+  session cache, prefix filtering, stale-response fencing, two-request cap
+  and deadline repair to avoid unnecessary congestion delays.
+- **Configuration:** optional native KDL overlay, custom HTTPS search
+  engines, configurable animations, and selection-counter visibility with
+  CLI overrides. See [configuration reference](docs/config-reference.md).
+
+No new runtime crate dependencies were added by the fork. The original
+optional wallpaper daemon remains available; the native launcher and web
+selector do not require a resident daemon.
+
+### Verified Stage 1.1 performance
+
+Measured on a CachyOS/Sway workstation, 1920×1200 at 1.35 scale, using
+interleaved quiescent tests. Baseline is the previously installed cumulative
+fork build based on `eb19798`, **not stock upstream Foto or fuzzel**.
+Desktop metrics use 30 runs per build; autocomplete uses 12 trials per
+scenario. PSS is proportional set size, not RSS.
+
+| Metric | Previous installed build | Stage 1.1 |
+|---|---:|---:|
+| Cold first frame (median) | 18.25 ms | 18.25 ms |
+| Warm first frame (median) | 18.64 ms | 18.34 ms |
+| Idle CPU | 0 ms | 0 ms |
+| Desktop idle PSS (median) | 8.513 MiB | 8.552 MiB |
+| Fast autocomplete (median) | 250.10 ms | 185.50 ms |
+| Normal autocomplete (median) | 250.97 ms | 209.16 ms |
+| Slow-network autocomplete (median) | 520.02 ms | 519.29 ms |
+| Cached re-query (median) | 248.879 ms | 0.654 ms |
+| Normal web selector active PSS (maximum) | 11.571 MiB | 8.332 MiB |
+| Full web process tree active PSS (maximum) | 22.504 MiB | 19.438 MiB |
+
+The normal web selector uses 28.0% less peak active PSS; cached repeats
+need no additional request. All 104 release tests, 14 isolated routing
+checks, eight desktop visual parity cases and nine live smoke checks passed.
+Strict Clippy passed. See [known limits](#known-limits-stage-11) for the
+accepted standalone idle-memory deviation and rejected keep-alive probe.
+The figures below in the original project comparison/performance sections
+are historical upstream measurements and should not be mixed with these
+fork benchmarks.
+
+### Build the fork
+
+```bash
+git clone https://github.com/kmanisk/Foto.git
+cd Foto
+cargo build --release --locked
+./target/release/foto --desktop
+./target/release/foto --web-search --top
+```
+
+The upstream installer and upstream release packages described below do
+not include the fork changes. Build from this repository to obtain them.
+For a managed installation, use the existing managed binary location
+rather than overwriting system packages. Native configuration is optional;
+do not replace an existing config or font manifest unnecessarily.
 
 <p align="center"><img src="docs/screenshots/apps.png" alt="foto application launcher" width="640"></p>
 
@@ -113,7 +195,7 @@ The installer detects Arch, Debian/Ubuntu, Fedora/RHEL and openSUSE and installs
 
 ## Installation
 
-### One-line install (recommended)
+### One-line install (original upstream only)
 
 ```bash
 curl -fsSL https://github.com/SONGOKU00mjk/Foto/releases/latest/download/install.sh | bash
@@ -127,7 +209,7 @@ avoid `/usr/local`, or `--no-deps` to skip package-manager calls:
 curl -fsSL https://github.com/SONGOKU00mjk/Foto/releases/latest/download/install.sh | bash -s -- --user
 ```
 
-### Clone and install
+### Clone and install (original upstream only)
 
 ```bash
 git clone https://github.com/SONGOKU00mjk/Foto
@@ -147,7 +229,7 @@ The installer:
 Options: `--build` (compile from source), `--user` (never install a system
 package), `--no-deps` (skip package-manager calls).
 
-### Packages
+### Packages (original upstream only)
 
 ```bash
 # Debian / Ubuntu
@@ -324,7 +406,7 @@ printf 'firefox\tFirefox\tbrowser\n' | foto --dmenu0 --with-nth 2 --match-nth 2 
 returns that query like fuzzel's dmenu. `--index` prints the original input
 index instead of the accepted field.
 
-## Performance
+## Historical upstream performance
 
 Measured on niri 26.04, 1920×1080, release build:
 
