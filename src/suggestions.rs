@@ -34,19 +34,29 @@ impl AdaptiveDebounce {
             elapsed.as_millis().min(2000) as u64,
         ));
     }
-    pub fn delay(&self, in_flight: usize) -> Duration {
+    fn cadence_delay(&self) -> Duration {
         Duration::from_millis(if self.settings.mode == DebounceMode::Fixed {
             self.settings.fixed_ms
-        } else if in_flight > 0 || self.rtt_ms.is_some_and(|rtt| rtt >= 220) {
-            self.settings.congestion_ms
         } else {
             match self.iki_ms {
                 Some(0..=80) => self.settings.fast_ms,
                 Some(81..=105) => self.settings.normal_ms,
-                Some(106..=160) => self.settings.slow_ms,
+                // A 130 ms timer is too close to a measured 129 ms
+                // inter-key interval. Allow bounded delivery jitter before
+                // sending a partial query; retain the configured floor.
+                Some(iki @ 106..=160) => self.settings.slow_ms.max(iki + 20).min(250),
                 _ => self.settings.fixed_ms,
             }
         })
+    }
+    pub fn delay(&self, in_flight: usize) -> Duration {
+        if self.settings.mode == DebounceMode::Adaptive
+            && (in_flight > 0 || self.rtt_ms.is_some_and(|rtt| rtt >= 220))
+        {
+            Duration::from_millis(self.settings.congestion_ms)
+        } else {
+            self.cadence_delay()
+        }
     }
 }
 
@@ -121,13 +131,13 @@ pub struct State {
     pub query: String,
     pub rows: Vec<String>,
     pub changed: Instant,
-    pub timer: bool,
     pub in_flight: usize,
     pub request_gen: u64,
     pub debounce: AdaptiveDebounce,
     pending: HashSet<String>,
     cache: Cache,
     resolved: bool,
+    superseded: bool,
 }
 impl Default for State {
     fn default() -> Self {
@@ -135,13 +145,13 @@ impl Default for State {
             query: String::new(),
             rows: Vec::new(),
             changed: Instant::now(),
-            timer: false,
             in_flight: 0,
             request_gen: 0,
             debounce: Default::default(),
             pending: Default::default(),
             cache: Default::default(),
             resolved: false,
+            superseded: false,
         }
     }
 }
@@ -179,11 +189,14 @@ impl State {
         self.query = query.to_owned();
         self.changed = now;
         self.resolved = false;
+        self.superseded |= !self.pending.is_empty();
         if !eligible(query) {
             self.rows.clear();
+            self.superseded = false;
         } else if let Some(rows) = self.cache.get(query.trim()) {
             self.rows = rows;
             self.resolved = true;
+            self.superseded = false;
         } else if forward && self.debounce.settings.prefix_filter {
             let q = query.trim().to_lowercase();
             self.rows.retain(|r| r.to_lowercase().starts_with(&q));
@@ -198,7 +211,25 @@ impl State {
             && eligible(&self.query)
             && !self.pending.contains(self.query.trim())
     }
-    pub fn begin(&mut self) -> Option<(u64, String)> {
+    pub fn request_delay(&self) -> Duration {
+        // A stale request must not penalize the latest quiet query if a
+        // slot is free. Keep the normal congestion policy otherwise.
+        if self.superseded && self.in_flight < self.debounce.settings.concurrency {
+            self.debounce.cadence_delay()
+        } else {
+            self.debounce.delay(self.in_flight)
+        }
+    }
+    pub fn deadline(&self) -> Instant {
+        self.changed + self.request_delay()
+    }
+    pub fn begin_due(&mut self, now: Instant) -> Option<(u64, String)> {
+        if now < self.deadline() {
+            return None;
+        }
+        self.begin()
+    }
+    fn begin(&mut self) -> Option<(u64, String)> {
         if !self.can_request() {
             return None;
         }
@@ -217,6 +248,7 @@ impl State {
             return false;
         }
         self.resolved = true;
+        self.superseded = false;
         self.cache.insert(&response.query, &response.rows);
         self.rows = response.rows;
         true
@@ -420,7 +452,7 @@ mod tests {
     #[test]
     fn cadence_and_congestion_choose_bounded_delays() {
         use super::*;
-        for (iki, expected) in [(40, 85), (94, 110), (129, 130), (180, 150)] {
+        for (iki, expected) in [(40, 85), (94, 110), (129, 149), (180, 150)] {
             let mut d = AdaptiveDebounce::default();
             for _ in 0..10 {
                 d.typed(Duration::from_millis(iki));
@@ -431,6 +463,66 @@ mod tests {
             assert_eq!(d.delay(0).as_millis(), 225);
         }
     }
+    #[test]
+    fn slow_cadence_margin_suppresses_partial_query() {
+        use super::*;
+        let mut s = State::default();
+        let start = Instant::now();
+        s.edit("linux", start);
+        s.edit("linux g", start + Duration::from_millis(129));
+        s.edit("linux ga", start + Duration::from_millis(258));
+        let prior_deadline = s.changed + Duration::from_millis(130);
+        assert!(s.begin_due(prior_deadline).is_none());
+        s.edit("linux gaming", start + Duration::from_millis(403));
+        assert!(
+            s.begin_due(prior_deadline + Duration::from_millis(19))
+                .is_none()
+        );
+        let deadline = s.deadline();
+        let (_, q) = s.begin_due(deadline).expect("latest quiet query");
+        assert_eq!(q, "linux gaming");
+        assert_eq!(s.in_flight, 1);
+    }
+
+    #[test]
+    fn superseding_query_uses_free_slot_without_congestion_delay() {
+        use super::*;
+        let mut s = State::default();
+        let start = Instant::now();
+        s.edit("linux", start);
+        let (generation, query) = s.begin_due(s.deadline()).expect("first");
+        s.edit("linux g", start + Duration::from_millis(160));
+        assert_eq!(s.debounce.delay(1), Duration::from_millis(225));
+        assert!(s.request_delay() < Duration::from_millis(225));
+        let (new_gen, new_query) = s.begin_due(s.deadline()).expect("second slot");
+        s.edit("linux gaming", start + Duration::from_millis(300));
+        assert!(!s.can_request());
+        assert!(s.begin_due(s.deadline()).is_none());
+        assert!(!s.complete(Response {
+            generation,
+            query,
+            rows: vec![],
+            elapsed: Duration::from_millis(350)
+        }));
+        assert!(s.request_delay() < Duration::from_millis(225));
+        let (latest_gen, latest_query) = s.begin_due(s.deadline()).expect("freed slot");
+        assert_eq!(s.in_flight, 2);
+        assert!(!s.complete(Response {
+            generation: new_gen,
+            query: new_query,
+            rows: vec!["stale".into()],
+            elapsed: Duration::from_millis(350)
+        }));
+        assert!(s.complete(Response {
+            generation: latest_gen,
+            query: latest_query,
+            rows: vec!["linux gaming os".into()],
+            elapsed: Duration::from_millis(350)
+        }));
+        assert_eq!(s.rows, ["linux gaming os"]);
+        assert_eq!(s.in_flight, 0);
+    }
+
     #[test]
     fn cache_never_exceeds_entry_or_byte_budget() {
         use super::*;

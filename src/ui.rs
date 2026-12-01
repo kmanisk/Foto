@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use calloop::channel::Event as ChannelEvent;
 use calloop::timer::TimeoutAction;
 use calloop::timer::Timer;
-use calloop::{EventLoop, LoopHandle, LoopSignal};
+use calloop::{EventLoop, LoopHandle, LoopSignal, RegistrationToken};
 use smithay_client_toolkit::activation::{ActivationHandler, ActivationState, RequestData};
 use smithay_client_toolkit::compositor::FrameCallbackData;
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
@@ -312,6 +312,7 @@ pub fn run(
         dmenu: dmenu_items,
         prompt_only,
         suggest_state: crate::suggestions::State::configured(suggestion_settings),
+        suggest_timer: None,
         suggest_tx,
         apps,
         images,
@@ -811,66 +812,67 @@ impl Ui {
     }
 
     fn schedule_suggestions(&mut self) {
-        if self.suggest_state.timer
-            || !self.suggest_state.can_request()
-            || self.closing
-            || self.exit.is_some()
-        {
+        if !self.suggest_state.can_request() || self.closing || self.exit.is_some() {
+            if let Some((token, _)) = self.suggest_timer.take() {
+                self.loop_handle.remove(token);
+            }
             return;
         }
         let Some(engine) = self.options.suggest_engine.clone() else {
             return;
         };
-        let delay = self
-            .suggest_state
-            .debounce
-            .delay(self.suggest_state.in_flight);
-        self.suggest_state.timer = true;
+        let deadline = self.suggest_state.deadline();
+        if let Some((token, existing)) = self.suggest_timer {
+            if existing <= deadline {
+                // The earlier wakeup can re-check the latest quiet deadline.
+                return;
+            }
+            // A shorter cadence or released request slot must not inherit
+            // the earlier generation's longer congestion deadline.
+            self.loop_handle.remove(token);
+            self.suggest_timer = None;
+        }
         let handle = self.loop_handle.clone();
-        if handle
-            .insert_source(
-                Timer::from_duration(delay.saturating_sub(self.suggest_state.changed.elapsed())),
-                move |_, _, ui: &mut Ui| {
-                    if !ui.closing && ui.exit.is_none() && ui.suggest_state.can_request() {
-                        let remaining = ui
-                            .suggest_state
-                            .debounce
-                            .delay(ui.suggest_state.in_flight)
-                            .saturating_sub(ui.suggest_state.changed.elapsed());
-                        if !remaining.is_zero() {
-                            return TimeoutAction::ToDuration(remaining);
+        if let Ok(token) =
+            handle.insert_source(Timer::from_deadline(deadline), move |_, _, ui: &mut Ui| {
+                if !ui.closing && ui.exit.is_none() && ui.suggest_state.can_request() {
+                    let now = Instant::now();
+                    let deadline = ui.suggest_state.deadline();
+                    if deadline > now {
+                        if let Some((_, existing)) = ui.suggest_timer.as_mut() {
+                            *existing = deadline;
                         }
-                        if let Some((generation, query)) = ui.suggest_state.begin() {
-                            ui.redraw();
-                            let tx = ui.suggest_tx.clone();
-                            let engine = engine.clone();
-                            let custom = ui
-                                .config
-                                .search_engines
-                                .engines
-                                .iter()
-                                .find(|e| e.key == engine)
-                                .and_then(|e| e.suggest_url.clone());
-                            std::thread::spawn(move || {
-                                let start = Instant::now();
-                                let rows =
-                                    crate::suggestions::fetch(&engine, &query, custom.as_deref());
-                                let _ = tx.send(crate::suggestions::Response {
-                                    generation,
-                                    query,
-                                    rows,
-                                    elapsed: start.elapsed(),
-                                });
-                            });
-                        }
+                        return TimeoutAction::ToInstant(deadline);
                     }
-                    ui.suggest_state.timer = false;
-                    TimeoutAction::Drop
-                },
-            )
-            .is_err()
+                    if let Some((generation, query)) = ui.suggest_state.begin_due(now) {
+                        ui.redraw();
+                        let tx = ui.suggest_tx.clone();
+                        let engine = engine.clone();
+                        let custom = ui
+                            .config
+                            .search_engines
+                            .engines
+                            .iter()
+                            .find(|e| e.key == engine)
+                            .and_then(|e| e.suggest_url.clone());
+                        std::thread::spawn(move || {
+                            let start = Instant::now();
+                            let rows =
+                                crate::suggestions::fetch(&engine, &query, custom.as_deref());
+                            let _ = tx.send(crate::suggestions::Response {
+                                generation,
+                                query,
+                                rows,
+                                elapsed: start.elapsed(),
+                            });
+                        });
+                    }
+                }
+                ui.suggest_timer = None;
+                TimeoutAction::Drop
+            })
         {
-            self.suggest_state.timer = false;
+            self.suggest_timer = Some((token, deadline));
         }
     }
 
@@ -3744,6 +3746,7 @@ struct Ui {
     dmenu: Option<Vec<String>>,
     prompt_only: bool,
     suggest_state: crate::suggestions::State,
+    suggest_timer: Option<(RegistrationToken, Instant)>,
     suggest_tx: calloop::channel::Sender<crate::suggestions::Response>,
     apps: Vec<AppEntry>,
     images: Vec<ImageEntry>,
