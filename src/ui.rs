@@ -1628,6 +1628,16 @@ impl Ui {
         let mut slots = std::mem::take(&mut self.render_slots);
         if self.render_size != Some(size) {
             slots.clear();
+            // wl_shm pools can only grow. A suggestion panel changes height
+            // between the engine list and query view; replace its old pool
+            // instead of retaining resident pages for the larger geometry.
+            // SCTK defers destruction of busy buffers until compositor release.
+            if self.options.suggest_engine.is_some()
+                && let Ok(replacement) =
+                    SlotPool::new(width as usize * height as usize * 4, &self.shm)
+            {
+                pool = replacement;
+            }
             self.render_size = Some(size);
         }
         let mut index = slots
@@ -3908,6 +3918,8 @@ impl LayerShellHandler for Ui {
         _serial: u32,
     ) {
         let desired = self.desired_size();
+        let previous_size = (self.width, self.height);
+        let already_configured = self.configured;
         self.width = if configure.new_size.0 > 0 {
             configure.new_size.0
         } else {
@@ -3924,6 +3936,16 @@ impl LayerShellHandler for Ui {
         self.configured = true;
         self.ensure_visible();
         self.apply_auto_height();
+        if already_configured
+            && self.options.suggest_engine.is_some()
+            && previous_size == (self.width, self.height)
+        {
+            // LayerShellHandler is called after SCTK acknowledges configure.
+            // No new pixels are needed for duplicate size notifications.
+            // Pending repaint/scale changes remain owned by draw_pending.
+            self.layer.commit();
+            return;
+        }
         if !self.fade_started {
             self.fade_started = true;
             self.start_fade();
