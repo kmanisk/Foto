@@ -348,7 +348,8 @@ pub fn run(
         layout_gen: 0,
         render_slots: Vec::new(),
         render_size: None,
-        last_navigation: None,
+        last_painted_selection: None,
+        paint_selection_position: 0.0,
         layer,
         seats,
         outputs,
@@ -374,7 +375,6 @@ pub fn run(
         closing: false,
         pending_exit: None,
         selection_anim: None,
-        selection_timer_pending: false,
         theme_details: false,
         last_resize: None,
         last_click: None,
@@ -1046,7 +1046,6 @@ impl Ui {
         } else {
             // A changed viewport already moves every row; never animate across it.
             self.selection_anim = None;
-            self.last_navigation = Some(Instant::now());
         }
         if previous_scroll == self.scroll && self.partial_list_eligible() {
             self.request_repaint(RepaintScope::SelectionOnly {
@@ -1069,49 +1068,12 @@ impl Ui {
             return;
         }
         let now = Instant::now();
-        let rapid = self
-            .last_navigation
-            .replace(now)
-            .is_some_and(|last| now.duration_since(last) < Duration::from_millis(80));
-        if rapid {
-            // Repeated keys should follow input immediately instead of keeping
-            // a full-frame animation running throughout a navigation burst.
-            self.selection_anim = None;
-            return;
-        }
+        // Retarget the in-progress slide rather than snapping to the previous
+        // logical row. The compositor callback advances it at output cadence.
+        let from = self.selection_anim.map_or(from, |animation| {
+            selection_position(animation, now, self.config.window.animation_duration_ms)
+        });
         self.selection_anim = Some((from, to, now));
-        if !self.selection_timer_pending {
-            self.schedule_selection_tick();
-        }
-    }
-
-    fn schedule_selection_tick(&mut self) {
-        self.selection_timer_pending = true;
-        let handle = self.loop_handle.clone();
-        let _ = handle.insert_source(
-            Timer::from_duration(Duration::from_millis(16)),
-            |_, _, ui: &mut Ui| {
-                ui.selection_tick();
-                TimeoutAction::Drop
-            },
-        );
-    }
-
-    fn selection_tick(&mut self) {
-        self.selection_timer_pending = false;
-        if self.selection_anim.is_none() {
-            return;
-        }
-        if let Some((_, _, start)) = self.selection_anim {
-            if start.elapsed()
-                >= Duration::from_millis(u64::from(self.config.window.animation_duration_ms))
-            {
-                self.selection_anim = None;
-            } else {
-                self.schedule_selection_tick();
-            }
-        }
-        self.redraw();
     }
 
     fn remember_edit(&mut self) {
@@ -1590,7 +1552,6 @@ impl Ui {
             && self.kind() == LayoutKind::List
             && !self.desktop_app_preview()
             && !self.hits.is_empty()
-            && self.selection_anim.is_none()
             && self.opacity == 1.0
             && !effects.gradient
             && !effects.top_highlight
@@ -1671,6 +1632,12 @@ impl Ui {
             });
         }
         let partial_eligible = self.partial_list_eligible() && format == wl_shm::Format::Abgr8888;
+        // Sample time once for all row bands in this frame. Different samples
+        // at a band boundary would produce a visible seam.
+        self.paint_selection_position = self.selection_anim.map_or(self.selection as f32, |a| {
+            selection_position(a, Instant::now(), self.config.window.animation_duration_ms)
+        });
+        let current = (self.selection, self.paint_selection_position);
         let result = (|| {
             let slot = match index {
                 Some(i) => slots.get_mut(i)?,
@@ -1681,13 +1648,23 @@ impl Ui {
             let bytes = slot.buffer.canvas(&mut pool)?;
             let mut canvas = Canvas::from_bytes(bytes, width, height)?;
             let dirty = if partial_eligible && slot.layout_gen == self.layout_gen {
-                scope.dirty_rows(slot.previous_selected)
+                scope.dirty_range(slot.previous_selected, self.last_painted_selection, current)
             } else {
                 None
             };
             let mut damage = [(0, 0); 4];
             let partial = if let Some(rows) = dirty {
-                self.paint_partial_list(&mut canvas, scale as f32, rows, &mut damage)
+                let counter_changed = slot.previous_selected.is_none_or(|old| old.0 != current.0)
+                    || self
+                        .last_painted_selection
+                        .is_none_or(|old| old.0 != current.0);
+                self.paint_partial_list(
+                    &mut canvas,
+                    scale as f32,
+                    rows,
+                    counter_changed,
+                    &mut damage,
+                )
             } else {
                 false
             };
@@ -1699,7 +1676,7 @@ impl Ui {
                 }
             }
             slot.layout_gen = self.layout_gen;
-            slot.previous_selected = partial_eligible.then_some(self.selection);
+            slot.previous_selected = partial_eligible.then_some(current);
             let surface = self.layer.wl_surface();
             surface.set_buffer_scale(scale as i32);
             if slot.buffer.attach_to(surface).is_err() {
@@ -1718,6 +1695,7 @@ impl Ui {
             self.frame_pending = true;
             self.repaint_pending = None;
             self.layer.commit();
+            self.last_painted_selection = Some(current);
             Some(())
         })();
         self.pool = Some(pool);
@@ -1789,7 +1767,7 @@ impl Ui {
         if self.partial_list_eligible() {
             // Use the same bounded row/header renderer for fresh and reused buffers.
             // This makes the dirty-region invariant independent of glyph bearings.
-            if self.paint_banded_list(canvas, &geometry, scale, None, &mut [(0, 0); 4]) {
+            if self.paint_banded_list(canvas, &geometry, scale, None, true, &mut [(0, 0); 4]) {
                 return;
             }
         }
@@ -2166,14 +2144,7 @@ impl Ui {
             8.0 * scale
         };
         if self.selection < self.hits.len() {
-            let mut index = self.selection as f32;
-            if let Some((from, to, start)) = self.selection_anim {
-                let t = (start.elapsed().as_secs_f32() * 1000.0
-                    / self.config.window.animation_duration_ms.max(1) as f32)
-                    .clamp(0.0, 1.0);
-                let eased = t * t * (3.0 - 2.0 * t);
-                index = from + (to - from) * eased;
-            }
+            let index = self.paint_selection_position;
             let y = geometry.content.y + (index - self.scroll as f32) * geometry.row_height + 1.0;
             let x = geometry.content.x;
             let w = geometry.content.w;
@@ -2367,11 +2338,19 @@ impl Ui {
         &mut self,
         canvas: &mut Canvas,
         scale: f32,
-        rows: [usize; 3],
+        rows: (usize, usize),
+        counter_changed: bool,
         damage: &mut [(u32, u32); 4],
     ) -> bool {
         let geometry = self.geometry();
-        self.paint_banded_list(canvas, &geometry, scale, Some(rows), damage)
+        self.paint_banded_list(
+            canvas,
+            &geometry,
+            scale,
+            Some(rows),
+            counter_changed,
+            damage,
+        )
     }
 
     // Header and row paint operations are clipped to disjoint, complete scanline
@@ -2381,7 +2360,8 @@ impl Ui {
         canvas: &mut Canvas,
         geometry: &Geometry,
         scale: f32,
-        dirty: Option<[usize; 3]>,
+        dirty: Option<(usize, usize)>,
+        counter_changed: bool,
         damage: &mut [(u32, u32); 4],
     ) -> bool {
         let border = (self.config.window.border_width * scale).ceil().max(0.0) as u32;
@@ -2409,7 +2389,10 @@ impl Ui {
                 rgba(colors.background),
             );
         };
-        if repaint_list_header(dirty.is_some(), self.config.window.show_selection_counter) {
+        if repaint_list_header(
+            dirty.is_some(),
+            self.config.window.show_selection_counter && counter_changed,
+        ) {
             let Some(mut header) = canvas.band(border, first) else {
                 return false;
             };
@@ -2419,9 +2402,16 @@ impl Ui {
             }
             self.paint_header(&mut header, geometry, font, scale, &colors);
         }
-        let mut damage_index = 1;
+        let highlight = self.paint_selection_position;
+        let (first_highlight, last_highlight) =
+            (highlight.floor() as usize, highlight.ceil() as usize);
+        if let Some((lo, hi)) = dirty {
+            let lo = lo.max(scroll).min(end);
+            let hi = hi.saturating_add(1).max(lo).min(end);
+            damage[1] = (boundary(lo), boundary(hi));
+        }
         for pos in self.scroll..end {
-            if dirty.is_some_and(|rows| !rows.contains(&pos)) {
+            if dirty.is_some_and(|(lo, hi)| pos < lo || pos > hi) {
                 continue;
             }
             let top = boundary(pos);
@@ -2431,12 +2421,8 @@ impl Ui {
             };
             if dirty.is_some() {
                 clear(&mut band, top, bottom);
-                if damage_index < damage.len() {
-                    damage[damage_index] = (top, bottom);
-                    damage_index += 1;
-                }
             }
-            if pos == self.selection {
+            if (first_highlight..=last_highlight).contains(&pos) {
                 self.paint_selection(&mut band, geometry, scale, &colors);
             }
             self.paint_list_row(&mut band, geometry, pos, font, scale, &colors);
@@ -3190,6 +3176,7 @@ impl Ui {
         {
             if !self.hits.is_empty() {
                 let previous = self.selection;
+                let previous_scroll = self.scroll;
                 let backwards = self.modifiers.shift || keysym.raw() == 0xfe20;
                 self.selection = if backwards {
                     (previous + self.hits.len() - 1) % self.hits.len()
@@ -3197,7 +3184,11 @@ impl Ui {
                     (previous + 1) % self.hits.len()
                 };
                 self.ensure_visible();
-                self.animate_selection(previous as f32, self.selection as f32);
+                if previous_scroll == self.scroll {
+                    self.animate_selection(previous as f32, self.selection as f32);
+                } else {
+                    self.selection_anim = None;
+                }
                 self.redraw();
             }
             return;
@@ -3653,14 +3644,37 @@ impl RepaintScope {
         }
     }
 
-    fn dirty_rows(self, stamp: Option<usize>) -> Option<[usize; 3]> {
-        match (self, stamp) {
-            (Self::SelectionOnly { previous, current }, Some(old)) => {
-                Some([old, previous, current])
-            }
-            _ => None,
+    fn dirty_range(
+        self,
+        slot: Option<(usize, f32)>,
+        presented: Option<(usize, f32)>,
+        current: (usize, f32),
+    ) -> Option<(usize, usize)> {
+        let Self::SelectionOnly {
+            previous,
+            current: selected,
+        } = self
+        else {
+            return None;
+        };
+        // Repaint the union of logical text colors and moving highlights in
+        // both the reused buffer and the last surface commit.
+        let mut lo = previous.min(selected);
+        let mut hi = previous.max(selected);
+        for (row, position) in [slot?, presented?, current] {
+            lo = lo.min(row).min(position.floor() as usize);
+            hi = hi.max(row).max(position.ceil() as usize);
         }
+        Some((lo, hi))
     }
+}
+
+fn selection_position(animation: (f32, f32, Instant), now: Instant, duration_ms: u32) -> f32 {
+    let (from, to, start) = animation;
+    let t = (now.saturating_duration_since(start).as_secs_f32() * 1000.0
+        / duration_ms.max(1) as f32)
+        .clamp(0.0, 1.0);
+    from + (to - from) * (t * t * (3.0 - 2.0 * t))
 }
 
 fn repaint_list_header(partial: bool, show_counter: bool) -> bool {
@@ -3669,7 +3683,8 @@ fn repaint_list_header(partial: bool, show_counter: bool) -> bool {
 
 #[cfg(test)]
 mod repaint_tests {
-    use super::{RepaintScope, repaint_list_header};
+    use super::{RepaintScope, repaint_list_header, selection_position};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn hidden_counter_needs_no_partial_header_damage() {
@@ -3690,9 +3705,15 @@ mod repaint_tests {
             for (frame, current) in [1, 2, 3, 4, 7, 11, 0, 3, 2, 1].into_iter().enumerate() {
                 let (stamp, rows, header) = &mut slots[frame % slot_count];
                 let scope = RepaintScope::SelectionOnly { previous, current };
-                let dirty = scope.dirty_rows(Some(*stamp)).expect("valid slot stamp");
-                for index in dirty {
-                    rows[index] = index == current;
+                let (lo, hi) = scope
+                    .dirty_range(
+                        Some((*stamp, *stamp as f32)),
+                        Some((previous, previous as f32)),
+                        (current, current as f32),
+                    )
+                    .expect("valid slot stamp");
+                for (index, selected) in rows.iter_mut().enumerate().take(hi + 1).skip(lo) {
+                    *selected = index == current;
                 }
                 if repaint_list_header(true, show) {
                     *header = Some(current);
@@ -3704,6 +3725,42 @@ mod repaint_tests {
                 previous = current;
             }
         }
+    }
+
+    #[test]
+    fn slide_retargets_without_a_position_jump_and_settles() {
+        let start = Instant::now();
+        let midway = start + Duration::from_millis(50);
+        let position = selection_position((0.0, 1.0, start), midway, 90);
+        assert!(position > 0.0 && position < 1.0);
+        let reversed = (position, 0.0, midway);
+        assert_eq!(selection_position(reversed, midway, 90), position);
+        assert_eq!(
+            selection_position(reversed, midway + Duration::from_millis(90), 90),
+            0.0
+        );
+        let onward = (position, 2.0, midway);
+        assert!(selection_position(onward, midway + Duration::from_millis(6), 90) > position);
+        assert_eq!(
+            selection_position(onward, midway + Duration::from_millis(90), 90),
+            2.0
+        );
+    }
+
+    #[test]
+    fn animated_damage_repairs_both_stale_slot_and_presented_highlight() {
+        let scope = RepaintScope::SelectionOnly {
+            previous: 4,
+            current: 4,
+        };
+        assert_eq!(
+            scope.dirty_range(Some((2, 1.5)), Some((3, 2.6)), (4, 3.2)),
+            Some((1, 4))
+        );
+        assert_eq!(
+            scope.dirty_range(Some((4, 4.0)), Some((4, 3.8)), (4, 4.0)),
+            Some((3, 4))
+        );
     }
 
     #[test]
@@ -3725,15 +3782,18 @@ mod repaint_tests {
         );
         assert_eq!(first.merge(RepaintScope::Full), RepaintScope::Full);
         assert_eq!(RepaintScope::Full.merge(next), RepaintScope::Full);
-        assert_eq!(next.dirty_rows(None), None);
-        assert_eq!(RepaintScope::Full.dirty_rows(Some(0)), None);
+        assert_eq!(next.dirty_range(None, Some((0, 0.0)), (8, 8.0)), None);
+        assert_eq!(
+            RepaintScope::Full.dirty_range(Some((0, 0.0)), Some((0, 0.0)), (8, 8.0)),
+            None
+        );
     }
 }
 
 struct ShmSlot {
     buffer: SlotBuffer,
     layout_gen: u64,
-    previous_selected: Option<usize>,
+    previous_selected: Option<(usize, f32)>,
 }
 
 struct Ui {
@@ -3786,7 +3846,8 @@ struct Ui {
     layout_gen: u64,
     render_slots: Vec<ShmSlot>,
     render_size: Option<(u32, u32, wl_shm::Format)>,
-    last_navigation: Option<Instant>,
+    last_painted_selection: Option<(usize, f32)>,
+    paint_selection_position: f32,
     layer: LayerSurface,
     seats: SeatState,
     outputs: OutputState,
@@ -3812,7 +3873,6 @@ struct Ui {
     closing: bool,
     pending_exit: Option<i32>,
     selection_anim: Option<(f32, f32, Instant)>,
-    selection_timer_pending: bool,
     theme_details: bool,
     last_resize: Option<(u32, u32)>,
     last_click: Option<(Instant, usize)>,
@@ -3860,7 +3920,25 @@ impl CompositorHandler for Ui {
     ) {
         if surface == self.layer.wl_surface() {
             self.frame_pending = false;
-            self.draw_pending();
+            if let Some((_, _, start)) = self.selection_anim {
+                if start.elapsed()
+                    >= Duration::from_millis(u64::from(self.config.window.animation_duration_ms))
+                {
+                    self.selection_anim = None;
+                }
+                // One repaint per compositor callback while moving, and one
+                // final settled frame. No periodic timer or idle polling.
+                if self.partial_list_eligible() {
+                    self.request_repaint(RepaintScope::SelectionOnly {
+                        previous: self.selection,
+                        current: self.selection,
+                    });
+                } else {
+                    self.redraw();
+                }
+            } else {
+                self.draw_pending();
+            }
         }
     }
 
@@ -4160,9 +4238,12 @@ impl PointerHandler for Ui {
                         };
                         self.last_click = Some((now, index));
                         let previous = self.selection;
+                        let previous_scroll = self.scroll;
                         self.selection = index;
                         self.ensure_visible();
-                        if previous != index {
+                        if previous_scroll != self.scroll {
+                            self.selection_anim = None;
+                        } else if previous != index {
                             self.animate_selection(previous as f32, index as f32);
                         }
                         if double_click {
