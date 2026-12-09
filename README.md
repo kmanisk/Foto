@@ -25,6 +25,8 @@ while retaining the original Wayland and wallpaper features.
 - **Native menus:** `--desktop`, `--bookmarks` and `--web-search`, native
   palette/scale integration, application previews, custom selector actions,
   keyboard navigation and managed workspace protection.
+- **Persistent selector pins:** opt-in Ctrl+P pin/unpin using stable entry IDs,
+  independent namespaces, pinned-first matching and an inline indicator.
 - **Faster rendering:** reusable Wayland SHM buffers, partial damage,
   coalesced animation frames, bounded text and icon caches, target-size icon
   decoding and lazy thumbnail work. Stage 1.1 reclaims old SHM pools on
@@ -405,6 +407,26 @@ printf 'firefox\tFirefox\tbrowser\n' | foto --dmenu0 --with-nth 2 --match-nth 2 
 `--only-match` rejects custom text; without it, Enter on an unmatched query
 returns that query like fuzzel's dmenu. `--index` prints the original input
 index instead of the accepted field.
+
+### Persistent selector pins
+
+Enable pins for a non-sensitive, single-selection `--dmenu` catalog:
+
+```bash
+printf 'Alpha\tid-a\nBeta\tid-b\n' |
+  foto --dmenu --only-match --with-nth 1 --accept-nth 2 \
+    --pin-namespace example --pin-id-nth 2
+```
+
+Ctrl+P toggles the highlighted entry without closing the menu. Matching pinned
+rows appear first, preserving the relative ranking within each group and the
+original output values and indices. Use a stable identity field, not a display
+label or list position. Each namespace persists up to 512 IDs in
+`$XDG_STATE_HOME/foto/pins/NAME.json` (default `~/.local/state/foto/pins/`).
+Writes are atomic; disabled selectors do not access pin storage.
+No new dependencies or background services. Password, multi-select and
+custom-key combinations are not supported. Keep sensitive clipboard data and
+retention policies in the caller's existing backend.
 
 ## Historical upstream performance
 

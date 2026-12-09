@@ -29,6 +29,14 @@ pub struct Cli {
     #[arg(long = "custom-key", value_parser = parse_custom_key)]
     pub custom_keys: Vec<(i32, crate::config::KeyChord)>,
 
+    /// Persist Ctrl+P pins for a named, non-sensitive dmenu catalog.
+    #[arg(long, value_parser = crate::pins::parse_namespace, requires_all = ["dmenu", "pin_id_nth"], conflicts_with_all = ["password", "multi_select", "custom_keys", "prompt_only"])]
+    pub pin_namespace: Option<String>,
+
+    /// Stable, non-secret identity field (1-based); independent of display and output.
+    #[arg(long, value_parser = parse_nth, requires = "pin_namespace")]
+    pub pin_id_nth: Option<usize>,
+
     /// Toggle multiple rows with Space or Ctrl+Space; accept original rows in order.
     #[arg(long, requires = "dmenu")]
     pub multi_select: bool,
@@ -273,6 +281,8 @@ pub struct Options {
     pub suggest_engine: Option<String>,
     pub web_engine_picker: bool,
     pub custom_keys: Vec<(i32, crate::config::KeyChord)>,
+    pub pin_namespace: Option<String>,
+    pub pin_id_nth: Option<usize>,
     pub multi_select: bool,
     pub no_mouse: bool,
     pub native_bookmarks: bool,
@@ -311,6 +321,8 @@ impl From<&Cli> for Options {
             suggest_engine: cli.suggest_engine.clone(),
             web_engine_picker: cli.web_engine_picker,
             custom_keys: cli.custom_keys.clone(),
+            pin_namespace: cli.pin_namespace.clone(),
+            pin_id_nth: cli.pin_id_nth,
             multi_select: cli.multi_select,
             no_mouse: cli.no_mouse,
             native_bookmarks: cli.bookmarks,

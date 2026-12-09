@@ -6,6 +6,7 @@ mod catalog;
 mod cli;
 mod config;
 mod desktop_menu;
+mod pins;
 mod render;
 mod search;
 mod state;

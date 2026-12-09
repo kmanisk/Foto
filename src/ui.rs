@@ -301,6 +301,22 @@ pub fn run(
     let pool = SlotPool::new((width * height * 4) as usize, &shm)
         .map_err(|err| anyhow::anyhow!("cannot create shm pool: {err}"))?;
 
+    let pins = match (
+        &options.pin_namespace,
+        options.pin_id_nth,
+        dmenu_items.as_deref(),
+    ) {
+        (Some(namespace), Some(field), Some(rows)) => {
+            match crate::pins::Pins::open(namespace, field, options.nth_delimiter, rows) {
+                Ok(pins) => Some(Box::new(pins)),
+                Err(err) => {
+                    tracing::warn!("cannot load selector pins: {err}");
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
     let selected_output = options.output.clone();
     let mut ui = Ui {
         qh: qh.clone(),
@@ -310,6 +326,7 @@ pub fn run(
         options,
         mode,
         dmenu: dmenu_items,
+        pins,
         prompt_only,
         suggest_state: crate::suggestions::State::configured(suggestion_settings),
         suggest_timer: None,
@@ -683,6 +700,25 @@ impl Ui {
             .draw(canvas, fields[2], x, ty, font * 0.85, rgba(c.text), w);
     }
 
+    fn toggle_pin(&mut self) {
+        let Some(index) = self.hits.get(self.selection).map(|hit| hit.index) else {
+            return;
+        };
+        let (Some(pins), Some(rows)) = (&mut self.pins, &self.dmenu) else {
+            return;
+        };
+        if let Err(err) = pins.toggle(rows, index) {
+            tracing::warn!("cannot toggle selector pin: {err}");
+            return;
+        }
+        self.refresh();
+        if let Some(position) = self.hits.iter().position(|hit| hit.index == index) {
+            self.selection = position;
+            self.ensure_visible();
+        }
+        self.redraw();
+    }
+
     fn theme_command(&mut self, action: &str) {
         if action == "sync" {
             println!("sync");
@@ -956,6 +992,9 @@ impl Ui {
         };
         self.previous_app_query = app_search.then(|| self.query.clone());
         self.hits = hits;
+        if let Some(pins) = &self.pins {
+            pins.prioritize(&mut self.hits);
+        }
         self.selection_anim = None;
         if self.theme_picker() || self.bookmark_picker() || self.options.desktop {
             self.selection = 0;
@@ -1774,7 +1813,11 @@ impl Ui {
         self.paint_header(canvas, &geometry, font, scale, &colors);
 
         if self.theme_picker() {
-            let hint = "Enter Apply   Ctrl+I Info   Ctrl+R Sync   Ctrl+D Delete";
+            let hint = if self.pins.is_some() {
+                "Enter Apply  Ctrl+P Pin  Ctrl+I Info  Ctrl+R Sync  Ctrl+D Del"
+            } else {
+                "Enter Apply   Ctrl+I Info   Ctrl+R Sync   Ctrl+D Delete"
+            };
             self.text.draw(
                 canvas,
                 hint,
@@ -2293,6 +2336,38 @@ impl Ui {
             );
             title_x += w;
             title_width = (title_width - w).max(0.0);
+        }
+        if self
+            .pins
+            .as_ref()
+            .is_some_and(|pins| pins.contains(hit.index))
+        {
+            // Small vector pushpin, independent of fonts and highlight offsets.
+            let x = rect.x + rect.w - 14.0 * scale;
+            let y = rect.y + (rect.h - 12.0 * scale) / 2.0;
+            canvas.fill_rect(x, y, 8.0 * scale, 2.0 * scale, match_color);
+            canvas.fill_rect(
+                x + 2.0 * scale,
+                y + 2.0 * scale,
+                4.0 * scale,
+                5.0 * scale,
+                match_color,
+            );
+            canvas.fill_rect(
+                x + 1.0 * scale,
+                y + 7.0 * scale,
+                6.0 * scale,
+                2.0 * scale,
+                match_color,
+            );
+            canvas.fill_rect(
+                x + 3.0 * scale,
+                y + 9.0 * scale,
+                2.0 * scale,
+                3.0 * scale,
+                match_color,
+            );
+            title_width = (title_width - 13.0 * scale).max(0.0);
         }
         let title_y = rect.y + (rect.h - font * 1.25) / 2.0;
         if !subtitle.is_empty() && rect.h > font * 2.0 {
@@ -3004,6 +3079,18 @@ impl Ui {
             return;
         }
         let keysym = event.keysym;
+        if self.pins.is_some()
+            && self.modifiers.ctrl
+            && !self.modifiers.alt
+            && !self.modifiers.logo
+            && !self.modifiers.shift
+            && matches!(keysym.raw(), 0x70 | 0x50)
+        {
+            if !repeat {
+                self.toggle_pin();
+            }
+            return;
+        }
         // Explicit per-menu action keys precede text editing shortcuts. Never repeat.
         if self.dmenu.is_some() || self.prompt_only {
             let m = self.modifiers;
@@ -3804,6 +3891,7 @@ struct Ui {
     options: Options,
     mode: Mode,
     dmenu: Option<Vec<String>>,
+    pins: Option<Box<crate::pins::Pins>>,
     prompt_only: bool,
     suggest_state: crate::suggestions::State,
     suggest_timer: Option<(RegistrationToken, Instant)>,
