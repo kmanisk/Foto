@@ -1,101 +1,80 @@
-# Foto — optimized Wayland launcher fork
+# Foto
 
-[![Upstream CI](https://github.com/SONGOKU00mjk/Foto/actions/workflows/ci.yml/badge.svg)](https://github.com/SONGOKU00mjk/Foto/actions/workflows/ci.yml)
 [![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
 [![Version](https://img.shields.io/badge/version-0.2.5-informational.svg)](CHANGELOG.md)
 [![Wayland](https://img.shields.io/badge/Wayland-layer--shell-7aa2f7.svg)](https://wayland.freedesktop.org/)
 
-**foto** is a fast, image-aware application launcher and wallpaper picker for
-Wayland compositors implementing `zwlr_layer_shell_v1` (niri, sway, Hyprland,
-river). It replaces fuzzel-style launchers while adding a visual wallpaper
-browser, a native background daemon, KDL configuration and a deliberately small
-runtime footprint: no GTK, no Qt, no GPU requirement.
+Foto is a fast, image-aware application launcher, selector and wallpaper picker
+for Wayland compositors implementing `zwlr_layer_shell_v1`, including niri,
+Sway, Hyprland and river. Written in Rust, it uses a native software renderer
+and KDL configuration without GTK, Qt or a GPU requirement.
 
-## About this fork
+Foto is maintained at [kmanisk/Foto](https://github.com/kmanisk/Foto).
+This repository is the current home for source, documentation and development.
 
-[kmanisk/Foto](https://github.com/kmanisk/Foto) is an independently maintained
-GPL-3.0-only fork of [SONGOKU00mjk/Foto](https://github.com/SONGOKU00mjk/Foto),
-based on upstream v0.2.5 (commit `c121939`). Credit for the original launcher,
-wallpaper picker and renderer belongs to the upstream project. This fork
-focuses on low-latency, on-demand launcher and selector workflows on Sway,
-while retaining the original Wayland and wallpaper features.
+## Features
 
-### What changed
+- **Application launcher:** XDG desktop entries, themed PNG/SVG icons, desktop
+  actions, frecency history, fuzzy matching and incremental search.
+- **Scriptable selectors:** stdin-based dmenu mode, NUL-separated input, field
+  selection, original indices, password mode, custom actions and multi-select.
+- **Persistent pins:** opt-in Ctrl+P pin/unpin, stable entry IDs, independent
+  namespaces and pinned-first matching.
+- **Wallpaper picker:** recursive image catalog, progressive thumbnails, large
+  previews, per-output selection and support for wally, swaybg, awww, native
+  backgrounds or custom commands.
+- **Native menus:** `--desktop`, `--bookmarks` and `--web-search`, with
+  configurable palette integration and application previews.
+- **Web search:** 14 built-in engines, bang shortcuts, Ctrl+E engine switching
+  and live autocomplete from seven providers. HTTPS requests use on-demand curl.
+- **Responsive rendering:** reusable Wayland SHM buffers, partial damage,
+  compositor-paced selection animation, bounded text/icon caches and selective
+  font loading. Autocomplete uses adaptive debounce and a bounded session cache.
+- **Configuration and input:** strict KDL validation, ten built-in themes,
+  custom themes, configurable keyboard shortcuts, clipboard paste, IME,
+  fractional scaling, mouse interaction and automatic window sizing.
 
-- **Native menus:** `--desktop`, `--bookmarks` and `--web-search`, native
-  palette/scale integration, application previews, custom selector actions,
-  keyboard navigation and managed workspace protection.
-- **Persistent selector pins:** opt-in Ctrl+P pin/unpin using stable entry IDs,
-  independent namespaces, pinned-first matching and an inline indicator.
-- **Faster rendering:** reusable Wayland SHM buffers, partial damage,
-  coalesced animation frames, bounded text and icon caches, target-size icon
-  decoding and lazy thumbnail work. Stage 1.1 reclaims old SHM pools on
-  web-panel resize and avoids duplicate same-size configure redraws.
-- **Faster startup and application search:** selective font loading instead
-  of scanning all system fonts, incremental substring ranking, title-first
-  smart matching, bounded typo recovery, and icon-context fallback.
-- **Native web search:** 14 built-in engines, Google fallback, bang shortcuts
-  and Ctrl+E engine switching. Seven providers support live autocomplete;
-  HTTPS uses the existing on-demand curl executable, not a resident service
-  or a linked HTTP client.
-- **Stage 1.1 suggestions:** adaptive debounce, 32-entry/32 KiB bounded
-  session cache, prefix filtering, stale-response fencing, two-request cap
-  and deadline repair to avoid unnecessary congestion delays.
-- **Configuration:** optional native KDL overlay, custom HTTPS search
-  engines, configurable animations, and selection-counter visibility with
-  CLI overrides. See [configuration reference](docs/config-reference.md).
+The optional native wallpaper daemon supports persistent per-output backgrounds
+and restores the last wallpaper. Launchers, selectors and web search run on
+demand without a resident daemon.
 
-No new runtime crate dependencies were added by the fork. The original
-optional wallpaper daemon remains available; the native launcher and web
-selector do not require a resident daemon.
+## Requirements
 
-### Verified Stage 1.1 performance
+| Component | Requirement |
+|---|---|
+| Session | Wayland with `zwlr_layer_shell_v1` (niri is the reference compositor) |
+| Runtime | `libxkbcommon` (`libxkbcommon0` on Debian/Ubuntu) |
+| Wallpapers | Optional: `wally`, `swaybg` or `awww`; the native backend has no extra dependency |
+| Build | Rust 1.95 or newer, `pkg-config` |
 
-Measured on a CachyOS/Sway workstation, 1920×1200 at 1.35 scale, using
-interleaved quiescent tests. Baseline is the previously installed cumulative
-fork build based on `eb19798`, **not stock upstream Foto or fuzzel**.
-Desktop metrics use 30 runs per build; autocomplete uses 12 trials per
-scenario. PSS is proportional set size, not RSS.
+## Installation
 
-| Metric | Previous installed build | Stage 1.1 |
-|---|---:|---:|
-| Cold first frame (median) | 18.25 ms | 18.25 ms |
-| Warm first frame (median) | 18.64 ms | 18.34 ms |
-| Idle CPU | 0 ms | 0 ms |
-| Desktop idle PSS (median) | 8.513 MiB | 8.552 MiB |
-| Fast autocomplete (median) | 250.10 ms | 185.50 ms |
-| Normal autocomplete (median) | 250.97 ms | 209.16 ms |
-| Slow-network autocomplete (median) | 520.02 ms | 519.29 ms |
-| Cached re-query (median) | 248.879 ms | 0.654 ms |
-| Normal web selector active PSS (maximum) | 11.571 MiB | 8.332 MiB |
-| Full web process tree active PSS (maximum) | 22.504 MiB | 19.438 MiB |
-
-The normal web selector uses 28.0% less peak active PSS; cached repeats
-need no additional request. All 104 release tests, 14 isolated routing
-checks, eight desktop visual parity cases and nine live smoke checks passed.
-Strict Clippy passed. See [known limits](#known-limits-stage-11) for the
-accepted standalone idle-memory deviation and rejected keep-alive probe.
-The figures below in the original project comparison/performance sections
-are historical upstream measurements and should not be mixed with these
-fork benchmarks.
-
-### Build the fork
+Build Foto from the maintained repository. Install Rust 1.95 or newer,
+`pkg-config` and the libxkbcommon development package for your distribution
+(`libxkbcommon` on Arch, `libxkbcommon-dev` on Debian/Ubuntu, or
+`libxkbcommon-devel` on Fedora).
 
 ```bash
 git clone https://github.com/kmanisk/Foto.git
 cd Foto
 cargo build --release --locked
-./target/release/foto --desktop
-./target/release/foto --web-search --top
+install -Dm755 target/release/foto ~/.local/bin/foto
+foto config init --if-missing
+foto
 ```
 
-The upstream installer and upstream release packages described below do
-not include the fork changes. Build from this repository to obtain them.
-For a managed installation, use the existing managed binary location
-rather than overwriting system packages. Native configuration is optional;
-do not replace an existing config or font manifest unnecessarily.
+Ensure `~/.local/bin` is on your `PATH`. If Foto is already managed by your
+dotfiles or a package manager, use that installation path instead.
+The native KDL configuration overlay is optional.
 
-<p align="center"><img src="docs/screenshots/apps.png" alt="foto application launcher" width="640"></p>
+Try the other modes:
+
+```bash
+foto --desktop
+foto --web-search --top
+foto wallpaper
+printf 'Alpha\nBeta\nGamma\n' | foto --dmenu --only-match
+```
 
 ## Screenshots
 
@@ -103,35 +82,9 @@ do not replace an existing config or font manifest unnecessarily.
 |---|---|---|
 | ![Launcher](docs/screenshots/apps.png) | ![Wallpaper picker](docs/screenshots/wallpapers.png) | ![dmenu](docs/screenshots/dmenu.png) |
 
-## Highlights
+## Historical comparison: Foto and fuzzel
 
-- **Launcher** — XDG desktop entries, themed PNG/SVG icons, fuzzy matching with
-  highlight ranges, smart case, per-field weights, frecency history, desktop
-  actions, xdg-activation tokens and terminal entries.
-- **dmenu** — `foto --dmenu` reads stdin and writes only the selection; supports
-  `--dmenu0`, `--with-nth`, `--accept-nth`, `--match-nth`, `--nth-delimiter`,
-  `--only-match`, `--index`, `--prompt-only`, `--password`, `--search` and
-  `--select-index`.
-- **Wallpapers** — recursive catalog, progressive thumbnails, large preview with
-  resolution/format/size/folder, current-wallpaper marker, per-output targeting.
-- **Backends** — wally (animated wallpapers, default), swaybg, awww, the native
-  daemon or an argv/shell command.
-- **Native daemon** — `foto wall-daemon` owns one background layer surface per
-  output, supports fill/fit/stretch/center/tile, restores the last wallpaper and
-  accepts per-output commands over a Unix socket.
-- **Configuration** — strict KDL schema with `path:line:column` errors, ten
-  built-in themes, colors-only custom themes with inheritance, every visual
-  option configurable,
-  and fully configurable multi-chord key bindings.
-- **Comfort** — clipboard paste, IME (text-input-v3), fractional scaling,
-  password mode, mouse click/double-click/scroll, selection slide animation,
-  fade-in/out, auto-height and content-sized windows.
-- **Small and quick** — ~5.1 MB stripped binary, ~32 ms to first frame, ~40 MB
-  warm picker RSS, no GTK/Qt/Pango/Cairo.
-
-## foto vs fuzzel
-
-Comparison against the fuzzel installed on this machine:
+Historical comparison of the original Foto v0.2.5 and the fuzzel build used on the test machine:
 `fuzzel 1.15.0 +cairo +png +svg(resvg)`, Arch package `1.15.0-3`,
 binary `/usr/bin/fuzzel` (245,152 bytes, 327.65 KiB installed).
 
@@ -182,78 +135,6 @@ shaper, image decoders and SVG rasterizer in the binary, so the 5.1 MiB file is
 larger but the runtime dependency set is much smaller (libxkbcommon only).
 Binary size and total footprint point in opposite directions; foto optimizes
 the latter while keeping the image and wallpaper features.
-
-## Requirements
-
-| Component | Requirement |
-|---|---|
-| Session | Wayland with `zwlr_layer_shell_v1` (niri is the reference compositor) |
-| Runtime | `libxkbcommon` (`libxkbcommon0` on Debian/Ubuntu) |
-| Wallpapers | Optional: `wally`, `swaybg` or `awww`; the native backend has no extra dependency |
-| Build | Rust 1.95 or newer, `pkg-config` |
-
-The installer detects Arch, Debian/Ubuntu, Fedora/RHEL and openSUSE and installs
-`libxkbcommon` through the system package manager before continuing.
-
-## Installation
-
-### One-line install (original upstream only)
-
-```bash
-curl -fsSL https://github.com/SONGOKU00mjk/Foto/releases/latest/download/install.sh | bash
-```
-
-This downloads the latest release, verifies its SHA-256, installs
-`libxkbcommon` if needed, and writes the commented config. Pass `--user` to
-avoid `/usr/local`, or `--no-deps` to skip package-manager calls:
-
-```bash
-curl -fsSL https://github.com/SONGOKU00mjk/Foto/releases/latest/download/install.sh | bash -s -- --user
-```
-
-### Clone and install (original upstream only)
-
-```bash
-git clone https://github.com/SONGOKU00mjk/Foto
-cd foto
-./contrib/install.sh
-```
-
-The installer:
-
-1. detects the distribution and installs `libxkbcommon` if it is missing;
-2. installs the matching `.deb`, `.rpm` or Arch package when one is available;
-3. otherwise installs the prebuilt binary to `$XDG_BIN_HOME` or `~/.local/bin`
-   (downloading the release and verifying its SHA-256 when `dist/foto` is absent);
-4. writes the complete commented config with `foto config init`;
-5. backs up an old prototype config and prints the niri setup snippet.
-
-Options: `--build` (compile from source), `--user` (never install a system
-package), `--no-deps` (skip package-manager calls).
-
-### Packages (original upstream only)
-
-```bash
-# Debian / Ubuntu
-sudo apt install ./foto_0.2.5_amd64.deb
-
-# Fedora / RHEL
-sudo dnf install ./foto-0.2.5-1.x86_64.rpm
-
-# Arch Linux
-sudo pacman -U foto-0.2.5-1-x86_64.pkg.tar.zst
-```
-
-All packages install the binary, desktop entry, icon, man page, example config
-and GPL-3.0 license.
-
-### From source
-
-```bash
-cargo build --release --locked
-install -Dm755 target/release/foto ~/.local/bin/foto
-foto config init
-```
 
 ## Quick start (niri)
 
@@ -428,9 +309,40 @@ No new dependencies or background services. Password, multi-select and
 custom-key combinations are not supported. Keep sensitive clipboard data and
 retention policies in the caller's existing backend.
 
-## Historical upstream performance
+## Historical Stage 1.1 performance
 
-Measured on niri 26.04, 1920×1080, release build:
+Measured on a CachyOS/Sway workstation, 1920×1200 at 1.35 scale, using
+interleaved quiescent tests. Baseline is the previously installed cumulative
+Foto build based on `eb19798`, **not the original Foto v0.2.5 or fuzzel**.
+Desktop metrics use 30 runs per build; autocomplete uses 12 trials per
+scenario. PSS is proportional set size, not RSS.
+
+| Metric | Previous installed build | Stage 1.1 |
+|---|---:|---:|
+| Cold first frame (median) | 18.25 ms | 18.25 ms |
+| Warm first frame (median) | 18.64 ms | 18.34 ms |
+| Idle CPU | 0 ms | 0 ms |
+| Desktop idle PSS (median) | 8.513 MiB | 8.552 MiB |
+| Fast autocomplete (median) | 250.10 ms | 185.50 ms |
+| Normal autocomplete (median) | 250.97 ms | 209.16 ms |
+| Slow-network autocomplete (median) | 520.02 ms | 519.29 ms |
+| Cached re-query (median) | 248.879 ms | 0.654 ms |
+| Normal web selector active PSS (maximum) | 11.571 MiB | 8.332 MiB |
+| Full web process tree active PSS (maximum) | 22.504 MiB | 19.438 MiB |
+
+The normal web selector uses 28.0% less peak active PSS; cached repeats
+need no additional request. All 104 release tests, 14 isolated routing
+checks, eight desktop visual parity cases and nine live smoke checks passed.
+Strict Clippy passed. See [known limits](#known-limits-stage-11) for the
+accepted standalone idle-memory deviation and rejected keep-alive probe.
+The figures below in the original project comparison/performance sections
+are historical measurements of the original project and should not be mixed
+with these later development benchmarks.
+
+## Original Foto performance
+
+Historical measurements from the original Foto v0.2.5 on niri 26.04,
+1920×1080, release build:
 
 | Metric | Value |
 |---|---|
@@ -473,15 +385,20 @@ The code is split into `config`, `catalog`, `search`, `render`, `wallpaper`
 (including the native daemon) and `ui` modules. Rendering is software-only
 (tiny-skia + cosmic-text).
 
-## License
+## Project history and license
 
-foto is licensed under the **GNU General Public License v3.0 only**
+Foto was originally created by SONGOKU00mjk. Development here continues from
+the original v0.2.5 (commit `c121939`), preserving its Git history and
+original authorship. The original public repository (SONGOKU00mjk/Foto)
+was unavailable when checked on 2026-12-13.
+
+Foto is licensed under the **GNU General Public License v3.0 only**
 (`GPL-3.0-only`). See [LICENSE](LICENSE).
 
 ## Disclaimer
 
-This is a vibe-coded project: it was built iteratively with heavy AI assistance,
-reviewed feature by feature on a live Wayland session. It is intended as a
+Foto has been developed iteratively with AI assistance and reviewed feature
+by feature on a live Wayland session. It is intended as a
 practical daily driver, not as audited or production-grade software. Review the
 code and back up your configuration before relying on it in critical setups.
 
